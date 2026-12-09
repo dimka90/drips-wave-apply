@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Drips Wave Apply — Sidebar</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="head">
+      <span class="dot"></span>
+      <h1>Drips Wave Apply</h1>
+      <button class="icon-btn" id="autoSettings" title="Settings">⚙</button>
+    </header>
+
+    <main class="body">
+      <section class="ctx">
+        <div class="ctx-line" id="ctxTitle">Open a Drips Wave issue…</div>
+        <div class="ctx-sub" id="ctxSub"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <strong>Application limit</strong>
+          <button class="link" id="quotaRefresh">refresh</button>
+        </div>
+        <div class="quota-nums">
+          <span><strong id="quotaUsed">—</strong> / <strong id="quotaLimit">—</strong> used</span>
+          <span id="quotaRemaining">—</span>
+        </div>
+        <div class="quota-track"><div class="quota-bar" id="quotaBar"></div></div>
+        <div class="quota-note" id="quotaNote">Loading…</div>
+        <div class="quota-list" id="quotaList"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <strong>Auto-apply</strong>
+          <button class="link" id="autoToggle">Enable</button>
+        </div>
+        <div class="auto-line">
+          <span class="auto-dot" id="autoDot"></span>
+          <span id="autoTitle">Auto-apply: Off</span>
+        </div>
+        <div class="auto-sub" id="autoSub">Loading…</div>
+        <div class="row">
+          <button class="btn" id="autoScan">Scan now</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <strong>Apply manually</strong>
+        </div>
+        <label class="lbl" for="message">Application message</label>
+        <textarea id="message" spellcheck="false"></textarea>
+        <div class="row">
+          <button class="btn primary" id="applyBtn" disabled>Apply to this issue</button>
+        </div>
+        <div class="row">
+          <button class="btn" id="saveBtn">Save as default</button>
+          <button class="btn" id="openBtn">Open issue</button>
+        </div>
+      </section>
+
+      <div class="status" id="status"></div>
+
+      <section class="card">
+        <div class="card-head">
+          <strong>History</strong>
+          <button class="link" id="historyBtn">show</button>
+        </div>
+        <div class="history hidden" id="historyPanel">
+          <div class="history-head">
+            <span>Recent applications</span>
+            <button class="link" id="clearHistory">clear</button>
+          </div>
+          <div class="history-list" id="historyList"></div>
+        </div>
+      </section>
+    </main>
+
+    <script src="lib.js"></script>
+    <script src="ui.js"></script>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

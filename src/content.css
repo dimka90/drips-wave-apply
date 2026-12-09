@@ -1,0 +1,358 @@
+:root {
+  --dwa-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
+    Arial, sans-serif;
+  --dwa-radius: 10px;
+  --dwa-shadow: 0 6px 24px rgba(16, 24, 40, 0.16);
+}
+
+/* Scoped CSS here wins over the host page's unlayered rules, so the widget
+   keeps a stable dark theme regardless of Drips' light/dark mode. */
+.dwa-panel,
+.dwa-toast,
+.dwa-modal,
+.dwa-bulk-bar,
+.dwa-modal-backdrop,
+.dwa-panel *,
+.dwa-toast *,
+.dwa-modal *,
+.dwa-bulk-bar *,
+.dwa-modal-backdrop * {
+  font-family: var(--dwa-font);
+  box-sizing: border-box;
+}
+.dwa-panel,
+.dwa-toast,
+.dwa-modal,
+.dwa-bulk-bar,
+.dwa-modal-backdrop {
+  color: #e8eef5;
+}
+
+/* Floating panel on issue detail pages */
+.dwa-panel {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 2147483000;
+  width: 320px;
+  background: #0f1a24;
+  border: 1px solid #223140;
+  border-radius: var(--dwa-radius);
+  box-shadow: var(--dwa-shadow);
+  overflow: hidden;
+}
+
+.dwa-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #13222f;
+  border-bottom: 1px solid #223140;
+  cursor: grab;
+  user-select: none;
+}
+
+.dwa-panel-header .dwa-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #4c8dff, #7a5cff);
+  flex: none;
+}
+
+.dwa-panel-title {
+  font-size: 13px;
+  font-weight: 600;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dwa-close {
+  border: none;
+  background: transparent;
+  color: #8fa3b5;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.dwa-close:hover {
+  color: #fff;
+}
+
+.dwa-panel-body {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dwa-meta {
+  font-size: 11px;
+  color: #8fa3b5;
+  word-break: break-all;
+}
+
+.dwa-label {
+  font-size: 12px;
+  color: #a9bccd;
+  font-weight: 600;
+}
+
+textarea.dwa-input,
+input.dwa-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: #0b141c;
+  border: 1px solid #2a3c4d;
+  border-radius: 8px;
+  color: #e8eef5;
+  font-family: inherit;
+  font-size: 13px;
+  padding: 8px 10px;
+  resize: vertical;
+}
+textarea.dwa-input {
+  min-height: 84px;
+}
+textarea.dwa-input:focus,
+input.dwa-input:focus {
+  outline: none;
+  border-color: #4c8dff;
+  box-shadow: 0 0 0 3px rgba(76, 141, 255, 0.2);
+}
+
+.dwa-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.dwa-btn {
+  border: 1px solid #2a3c4d;
+  background: #16242f;
+  color: #e8eef5;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  transition: transform 0.08s ease, background 0.15s ease;
+}
+.dwa-btn:hover {
+  background: #1d2f3d;
+}
+.dwa-btn:active {
+  transform: translateY(1px);
+}
+.dwa-btn[disabled] {
+  opacity: 0.55;
+  cursor: default;
+}
+.dwa-btn-primary {
+  background: linear-gradient(135deg, #4c8dff, #6a5cff);
+  border-color: transparent;
+  color: #fff;
+  flex: 1;
+}
+.dwa-btn-primary:hover {
+  background: linear-gradient(135deg, #5a97ff, #7868ff);
+}
+.dwa-btn-ghost {
+  background: transparent;
+}
+
+.dwa-status {
+  font-size: 12px;
+  min-height: 16px;
+  line-height: 16px;
+}
+.dwa-status.ok {
+  color: #5cd68a;
+}
+.dwa-status.err {
+  color: #ff7a7a;
+}
+.dwa-status.info {
+  color: #8fa3b5;
+}
+
+/* Toast */
+.dwa-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 2147483600;
+  max-width: 360px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  background: #0f1a24;
+  border: 1px solid #223140;
+  box-shadow: var(--dwa-shadow);
+  animation: dwa-slide-in 0.18s ease;
+}
+.dwa-toast.ok {
+  border-color: #2f6b45;
+}
+.dwa-toast.err {
+  border-color: #7a3a3a;
+}
+@keyframes dwa-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Fold button on list rows */
+.dwa-fold-btn {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  font-family: var(--dwa-font);
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 6px;
+  border: 1px solid #2a3c4d;
+  background: #16242f;
+  color: #d7e3ee;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+.dwa-has-fold:hover .dwa-fold-btn,
+.dwa-fold-btn:focus {
+  opacity: 1;
+}
+.dwa-fold-btn:hover {
+  background: #22384a;
+}
+.dwa-fold-btn.dwa-folded {
+  opacity: 1;
+  background: linear-gradient(135deg, #4c8dff, #6a5cff);
+  border-color: transparent;
+  color: #fff;
+}
+
+/* Bulk toolbar */
+.dwa-bulk-bar {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 18px;
+  z-index: 2147483200;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: #0f1a24;
+  border: 1px solid #223140;
+  border-radius: 999px;
+  box-shadow: var(--dwa-shadow);
+  font-size: 13px;
+}
+.dwa-bulk-bar .dwa-count {
+  color: #8fa3b5;
+  white-space: nowrap;
+}
+.dwa-checkbox-wrap {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  z-index: 6;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.dwa-has-fold:hover .dwa-checkbox-wrap,
+.dwa-checkbox-wrap:has(input:checked) {
+  opacity: 1;
+}
+.dwa-checkbox-wrap input {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+  accent-color: #4c8dff;
+}
+
+/* Modal */
+.dwa-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483400;
+  background: rgba(6, 12, 18, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.dwa-modal {
+  width: 520px;
+  max-width: 100%;
+  max-height: 80vh;
+  overflow: auto;
+  background: #0f1a24;
+  border: 1px solid #223140;
+  border-radius: 12px;
+  box-shadow: var(--dwa-shadow);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.dwa-modal h3 {
+  margin: 0;
+  font-size: 15px;
+}
+.dwa-progress-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 40vh;
+  overflow: auto;
+  font-size: 12px;
+}
+.dwa-progress-item {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: #0b141c;
+}
+.dwa-progress-item .dwa-pi-title {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #c9d7e4;
+}
+.dwa-progress-item .dwa-pi-state {
+  font-weight: 700;
+  white-space: nowrap;
+}
+.dwa-pi-state.ok {
+  color: #5cd68a;
+}
+.dwa-pi-state.err {
+  color: #ff7a7a;
+}
+.dwa-pi-state.run {
+  color: #4c8dff;
+}
+.dwa-pi-state.skip {
+  color: #8fa3b5;
+}

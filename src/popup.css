@@ -1,0 +1,233 @@
+:root {
+  --bg: #0f1a24;
+  --bg2: #0b141c;
+  --line: #223140;
+  --line2: #2a3c4d;
+  --fg: #e8eef5;
+  --muted: #8fa3b5;
+  --accent: #4c8dff;
+  --accent2: #6a5cff;
+  --ok: #5cd68a;
+  --err: #ff7a7a;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  width: 340px;
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
+    Arial, sans-serif;
+  font-size: 13px;
+}
+.head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #13222f;
+  border-bottom: 1px solid var(--line);
+}
+.head .dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--accent), var(--accent2));
+}
+.head h1 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+}
+.body {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ctx {
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.ctx-line {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctx-sub {
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 2px;
+  word-break: break-all;
+}
+.auto {
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.auto-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.auto-head strong {
+  font-size: 12px;
+}
+.auto-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.auto-dot.on {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(92, 214, 138, 0.18);
+}
+.auto-dot.busy {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(76, 141, 255, 0.18);
+}
+.auto-sub {
+  color: var(--muted);
+  font-size: 11px;
+  margin: 4px 0 6px 14px;
+}
+.auto-actions .btn {
+  flex: 1;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.lbl {
+  color: #a9bccd;
+  font-weight: 600;
+  font-size: 12px;
+}
+textarea {
+  width: 100%;
+  min-height: 78px;
+  resize: vertical;
+  background: var(--bg2);
+  border: 1px solid var(--line2);
+  border-radius: 8px;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 13px;
+  padding: 8px 10px;
+}
+textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(76, 141, 255, 0.2);
+}
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.spacer {
+  flex: 1;
+}
+.btn {
+  border: 1px solid var(--line2);
+  background: #16242f;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  transition: transform 0.08s ease, background 0.15s ease;
+}
+.btn:hover {
+  background: #1d2f3d;
+}
+.btn:active {
+  transform: translateY(1px);
+}
+.btn[disabled] {
+  opacity: 0.55;
+  cursor: default;
+}
+.btn.primary {
+  flex: 1;
+  background: linear-gradient(135deg, var(--accent), var(--accent2));
+  border-color: transparent;
+  color: #fff;
+}
+.btn.primary:hover {
+  background: linear-gradient(135deg, #5a97ff, #7868ff);
+}
+.status {
+  min-height: 16px;
+  font-size: 12px;
+}
+.status.ok {
+  color: var(--ok);
+}
+.status.err {
+  color: var(--err);
+}
+.status.info {
+  color: var(--muted);
+}
+.hidden {
+  display: none !important;
+}
+.history {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.history-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.link {
+  background: none;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
+}
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow: auto;
+}
+.history-item {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--bg2);
+}
+.history-item .hi-state {
+  font-weight: 700;
+}
+.hi-state.ok {
+  color: var(--ok);
+}
+.hi-state.err {
+  color: var(--err);
+}
+.history-item .hi-meta {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #c9d7e4;
+}

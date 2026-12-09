@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Drips Wave Apply</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="head">
+      <span class="dot"></span>
+      <h1>Drips Wave Apply</h1>
+    </header>
+
+    <main class="body">
+      <section class="ctx" id="context">
+        <div class="ctx-line" id="ctxTitle">Open a Drips Wave issue…</div>
+        <div class="ctx-sub" id="ctxSub"></div>
+      </section>
+
+      <section class="auto" id="autoCard">
+        <div class="auto-head">
+          <span class="auto-dot" id="autoDot"></span>
+          <strong id="autoTitle">Auto-apply: Off</strong>
+          <span class="spacer"></span>
+          <button class="link" id="autoToggle">Enable</button>
+        </div>
+        <div class="auto-sub" id="autoSub">Loading…</div>
+        <div class="row auto-actions">
+          <button class="btn" id="autoScan">Scan now</button>
+          <button class="btn" id="autoSettings">Settings</button>
+        </div>
+      </section>
+
+      <label class="lbl" for="message">Application message</label>
+      <textarea id="message" spellcheck="false"></textarea>
+
+      <div class="row">
+        <button class="btn primary" id="applyBtn" disabled>Apply to this issue</button>
+      </div>
+      <div class="row">
+        <button class="btn" id="saveBtn">Save as default</button>
+        <button class="btn" id="openBtn">Open issue</button>
+      </div>
+      <div class="row">
+        <button class="btn" id="historyBtn">History</button>
+        <button class="btn" id="openSidebar">Open sidebar</button>
+        <span class="spacer"></span>
+      </div>
+
+      <div class="status" id="status"></div>
+
+      <section class="history hidden" id="historyPanel">
+        <div class="history-head">
+          <strong>Recent applications</strong>
+          <button class="link" id="clearHistory">clear</button>
+        </div>
+        <div class="history-list" id="historyList"></div>
+      </section>
+    </main>
+
+    <script src="lib.js"></script>
+    <script src="ui.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

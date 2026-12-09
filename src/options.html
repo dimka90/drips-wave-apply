@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Drips Wave Apply — Auto Apply</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>Drips Wave Apply</h1>
+        <span class="version">auto-apply</span>
+      </div>
+      <div class="top-actions">
+        <span class="badge" id="statusBadge">Loading…</span>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <!-- Automation -->
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Automation</h2>
+            <p class="sub">
+              Automatically apply to open issues with no applications and no
+              linked PR. Your live Drips application quota (e.g. 15 slots) is
+              checked before every scan, and scanning pauses until a slot frees.
+            </p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="enabled" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="grid">
+          <label class="field">
+            <span>Scan scope</span>
+            <select id="scope">
+              <option value="all">All repos in the Wave</option>
+              <option value="favorites">Favorites only</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Scan interval</span>
+            <select id="interval">
+              <option value="5">Every 5 minutes</option>
+              <option value="15">Every 15 minutes</option>
+              <option value="30">Every 30 minutes</option>
+              <option value="60">Every hour</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Max applies per scan</span>
+            <input type="number" id="maxPerScan" min="1" max="200" step="1" />
+            <small>Safety cap to avoid bursts and rate limits.</small>
+          </label>
+          <label class="field">
+            <span>Wave program slug</span>
+            <div class="inline">
+              <input type="text" id="programSlug" placeholder="stellar" />
+              <button class="btn" id="resolveBtn">Resolve</button>
+            </div>
+            <small id="programIdLabel">Program id: —</small>
+          </label>
+        </div>
+
+        <label class="field block">
+          <span>Application message</span>
+          <textarea id="message" rows="3" spellcheck="false"></textarea>
+        </label>
+
+        <div class="actions">
+          <button class="btn primary" id="scanNow">Scan now</button>
+          <span class="hint" id="saveHint">Changes save automatically.</span>
+        </div>
+
+        <div class="stats">
+          <div><span>Last scan</span><strong id="lastScan">never</strong></div>
+          <div><span>Total auto-applied</span><strong id="totalApplied">0</strong></div>
+          <div class="err-wrap" id="errWrap" hidden>
+            <span>Last error</span><strong id="lastError"></strong>
+          </div>
+        </div>
+      </section>
+
+      <!-- Favorites -->
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Favorite projects</h2>
+            <p class="sub">
+              Pick repos from this Wave or paste a GitHub URL. They are used by
+              the “Favorites only” scope and shown for quick reference.
+            </p>
+          </div>
+          <span class="count" id="favCount">0 repos</span>
+        </div>
+
+        <div class="repo-finder">
+          <div class="inline">
+            <input
+              type="search"
+              id="repoSearch"
+              placeholder="Search repos by name…"
+            />
+            <button class="btn" id="repoSearchBtn">Search</button>
+          </div>
+          <div class="inline">
+            <input
+              type="text"
+              id="repoPaste"
+              placeholder="…or paste https://github.com/owner/repo"
+            />
+            <button class="btn" id="repoAddPaste">Add</button>
+          </div>
+          <div class="finder-msg" id="finderMsg"></div>
+          <div class="results" id="repoResults"></div>
+        </div>
+
+        <div class="favorites" id="favorites"></div>
+      </section>
+
+      <!-- Log -->
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Activity log</h2>
+            <p class="sub">Last 300 automation events.</p>
+          </div>
+          <button class="btn ghost" id="clearLog">Clear log</button>
+        </div>
+        <div class="log" id="log"></div>
+      </section>
+    </main>
+
+    <script src="lib.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>
