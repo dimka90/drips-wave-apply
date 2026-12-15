@@ -205,6 +205,12 @@ body {
   border-color: rgba(85, 85, 255, 0.32);
 }
 
+.pill.warn {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: rgba(251, 191, 36, 0.3);
+}
+
 .lbl-opt {
   color: var(--dim);
   font-weight: 400;

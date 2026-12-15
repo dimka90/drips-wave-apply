@@ -1193,6 +1193,190 @@ test("repo-only Auto-Pick prioritizes 200->150->100 pts (fewest applicants first
   assert.equal(postedIds.length, 0);
 });
 
+test("auto-pick vetting: 150-pt pagination, resolvedInWave filter, 409 cap, terminal 400 stop, and scan mutual exclusion", async () => {
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+  const repoId = "repo-vet-1";
+  let scenario = "page150"; // "page150" | "terminal400" | "conflictStorm" | "race"
+  let pagesFetched = 0;
+  let postAttempts = 0;
+  let lastQuery = null;
+  let releaseApplyGate = null;
+
+  const { send } = bootMockWorker(async (url, opts = {}) => {
+    const u = new URL(url);
+    const p = u.pathname;
+    if (p === `/api/wave-programs/${pid}/repos/applications`) {
+      return jsonResponse({
+        data: [
+          {
+            id: "wpr-vet",
+            waveProgramId: pid,
+            status: "approved",
+            repo: {
+              id: repoId,
+              gitHubRepoName: "vet-repo",
+              gitHubRepoFullName: "stellar-org/vet-repo",
+            },
+          },
+        ],
+      });
+    }
+    if (p === `/api/wave-programs/${pid}/quotas/applications/details`) {
+      return jsonResponse({ used: 0, limit: 15, remaining: 15, applications: [] });
+    }
+    if (p === "/api/issues") {
+      lastQuery = Object.fromEntries(u.searchParams.entries());
+      const page = Number(u.searchParams.get("page") || 1);
+      pagesFetched++;
+      if (scenario === "page150") {
+        if (page === 1) {
+          // 25 contested 150-pt issues + 1 resolved 200-pt issue that must be skipped
+          const rows = Array.from({ length: 25 }, (_, idx) => ({
+            id: `30000000-0000-0000-0000-000000000${String(idx + 1).padStart(3, "0")}`,
+            gitHubIssueNumber: idx + 1,
+            title: `Contested 150 #${idx + 1}`,
+            state: "open",
+            points: 150,
+            complexity: "medium",
+            pendingApplicationsCount: 3,
+            assignedApplicant: null,
+            prLink: null,
+          }));
+          rows.unshift({
+            id: "30000000-0000-0000-0000-000000009999",
+            gitHubIssueNumber: 999,
+            title: "Already resolved 200",
+            state: "open",
+            points: 200,
+            complexity: "large",
+            pendingApplicationsCount: 0,
+            assignedApplicant: null,
+            resolvedInWave: { id: "wave-11" },
+          });
+          return jsonResponse({ data: rows, pagination: { hasNextPage: true } });
+        }
+        // Page 2 holds a 0-applicant 150-pt issue!
+        return jsonResponse({
+          data: [
+            {
+              id: "30000000-0000-0000-0000-000000000888",
+              gitHubIssueNumber: 888,
+              title: "Fresh 0-app 150 on page 2",
+              state: "open",
+              points: 150,
+              complexity: "medium",
+              pendingApplicationsCount: 0,
+              assignedApplicant: null,
+              prLink: null,
+            },
+          ],
+          pagination: { hasNextPage: false },
+        });
+      }
+      // 20 open 200-pt issues for terminal400 / conflictStorm / race
+      const rows = Array.from({ length: 20 }, (_, idx) => ({
+        id: `40000000-0000-0000-0000-000000000${String(idx + 1).padStart(3, "0")}`,
+        gitHubIssueNumber: idx + 1,
+        title: `Issue #${idx + 1}`,
+        state: "open",
+        points: 200,
+        complexity: "large",
+        pendingApplicationsCount: 0,
+        assignedApplicant: null,
+        prLink: null,
+      }));
+      return jsonResponse({ data: rows, pagination: { hasNextPage: false } });
+    }
+    if (p.endsWith("/applications") && opts.method === "POST") {
+      postAttempts++;
+      if (scenario === "terminal400") {
+        return jsonResponse({ error: "No active wave for this wave program" }, 400);
+      }
+      if (scenario === "conflictStorm") {
+        return jsonResponse({ error: "Already applied" }, 409);
+      }
+      if (scenario === "race") {
+        if (!releaseApplyGate) {
+          await new Promise((r) => {
+            releaseApplyGate = r;
+          });
+        }
+        return jsonResponse({ id: "race-app-" + postAttempts }, 201);
+      }
+      return jsonResponse({ id: "app-" + postAttempts }, 201);
+    }
+    return jsonResponse({}, 404);
+  });
+
+  // 1. 150-pt top-tier repo paginates into page 2 and finds 0-applicant #888 while filtering out resolved #999
+  const prev150 = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/vet-repo",
+    issueNumbers: "",
+    maxPerRepo: 2,
+    programId: pid,
+    dryRun: true,
+  });
+  assert.equal(prev150.ok, true);
+  assert.equal(lastQuery.appliedToByUserCurrentWave, "false");
+  assert.equal(pagesFetched, 2, "Expected page 2 fetch since top tier (150) continued across page boundary");
+  assert.equal(prev150.items[0].issueNumber, 888, "Expected 0-app 150-pt issue #888 from page 2 to rank #1");
+  assert.ok(!prev150.items.some((i) => i.issueNumber === 999), "Resolved wave issue #999 must be excluded");
+
+  // 2. Terminal 400 ("No active wave") stops after 1 attempt (does not waste a 2nd POST)
+  scenario = "terminal400";
+  postAttempts = 0;
+  const termRes = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/vet-repo",
+    message: "Hello maintainer, please can I take this?",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: false,
+  });
+  assert.equal(termRes.ok, true);
+  assert.equal(postAttempts, 1, "Terminal 400 error should stop immediately after 1st failure");
+  assert.equal(termRes.summary.failed, 1);
+
+  // 3. 409 conflict storm caps at 12 POST attempts (out of 20 candidates)
+  scenario = "conflictStorm";
+  postAttempts = 0;
+  const stormRes = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/vet-repo",
+    message: "Hello maintainer, please can I take this?",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: false,
+  });
+  assert.equal(stormRes.ok, true);
+  assert.equal(postAttempts, 12, "409 conflict fallthrough must cap at 12 attempts");
+  assert.equal(stormRes.summary.skipped, 12);
+
+  // 4. Concurrent SCAN_NOW defers cleanly while live TARGETED_APPLY is in flight
+  scenario = "race";
+  postAttempts = 0;
+  const livePromise = send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/vet-repo",
+    message: "Hello maintainer, please can I take this?",
+    maxPerRepo: 1,
+    programId: pid,
+    dryRun: false,
+  });
+  // Yield until applyToIssue reaches the gate
+  while (!releaseApplyGate) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const scanDuringTargeted = await send({ type: "SCAN_NOW" });
+  assert.equal(scanDuringTargeted.ok, true);
+  assert.equal(scanDuringTargeted.queued, true, "runScan must defer cleanly while targeted apply is running");
+  releaseApplyGate();
+  const raceRes = await livePromise;
+  assert.equal(raceRes.ok, true);
+  assert.equal(raceRes.summary.applied, 1);
+});
+
 console.log("Running Drips Wave Apply test suite...\n");
 for (const { name, fn } of queue) {
   await fn();

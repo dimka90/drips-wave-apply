@@ -505,15 +505,31 @@ async function lookupIssuesByNumbersBatch(
   return byNumber;
 }
 
+function isEligibleRepoIssue(issue) {
+  return Boolean(
+    issue &&
+      issue.id &&
+      issue.state === "open" &&
+      !issue.assignedApplicant &&
+      !issue.prLink &&
+      !issue.hasPr &&
+      !issue.completedAt &&
+      !issue.resolvedInWave,
+  );
+}
+
 async function fetchRepoOpenIssues(programId, repoId, minNeeded = 4) {
   const seen = new Set();
   const issues = [];
   const basePath =
     `/issues?limit=100&waveProgramId=${encodeURIComponent(programId)}` +
     `&repoId=${encodeURIComponent(repoId)}` +
-    `&state=open&applicantAssigned=false&hasPr=false&sortBy=points&sortOrder=desc`;
+    `&state=open&applicantAssigned=false&hasPr=false&appliedToByUserCurrentWave=false` +
+    `&sortBy=points&sortOrder=desc`;
 
   let lastErr = null;
+  let topPts = null;
+  let eligibleCount = 0;
   for (let page = 1; page <= 3; page++) {
     const res = await apiGet(`${basePath}&page=${page}`);
     if (!res.ok) {
@@ -525,17 +541,46 @@ async function fetchRepoOpenIssues(programId, repoId, minNeeded = 4) {
       if (!row?.id || seen.has(row.id)) continue;
       seen.add(row.id);
       issues.push(row);
+      if (isEligibleRepoIssue(row)) {
+        eligibleCount++;
+        const pts = S.getIssuePoints(row);
+        if (topPts === null || pts > topPts) topPts = pts;
+      }
     }
     const hasNext = Boolean(res.data?.pagination?.hasNextPage);
     if (!hasNext || rows.length === 0) break;
     const lastPts = S.getIssuePoints(rows[rows.length - 1]);
-    if (issues.length >= Math.max(20, minNeeded * 3) && lastPts < 200) break;
+    if (
+      topPts !== null &&
+      eligibleCount >= Math.max(20, minNeeded * 3) &&
+      lastPts < topPts
+    ) {
+      break;
+    }
   }
 
   if (!issues.length && lastErr) {
     return { ok: false, status: lastErr.status, error: lastErr.error };
   }
   return { ok: true, issues };
+}
+
+function isTerminalApplyError(res) {
+  if (!res) return false;
+  if (res.status === 401 || res.status === 403 || res.status === 429) {
+    return true;
+  }
+  const msg = String(res.error || "").toLowerCase();
+  return (
+    msg.includes("limit") ||
+    msg.includes("quota") ||
+    msg.includes("no active wave") ||
+    msg.includes("turnstile") ||
+    msg.includes("captcha") ||
+    msg.includes("suspended") ||
+    msg.includes("restricted") ||
+    msg.includes("identity check")
+  );
 }
 
 function summarizePointTiers(issues) {
@@ -565,6 +610,12 @@ async function applyTargetedIssues(payload = {}) {
 
   if (!dryRun && targetedRunning) {
     return { ok: false, error: "A targeted apply batch is already running." };
+  }
+  if (!dryRun && scanning) {
+    return {
+      ok: false,
+      error: "Background Auto-Apply scan is running — retry in a moment.",
+    };
   }
 
   const hasRawNumbers = Array.isArray(rawNumbers)
@@ -686,14 +737,7 @@ async function applyTargetedIssues(payload = {}) {
 
     if (autoPick) {
       const eligible = (issueLookup.issues || []).filter(
-        (issue) =>
-          issue &&
-          issue.id &&
-          issue.state === "open" &&
-          !issue.assignedApplicant &&
-          !issue.prLink &&
-          !issue.hasPr &&
-          !appliedIssueIds.has(issue.id),
+        (issue) => isEligibleRepoIssue(issue) && !appliedIssueIds.has(issue.id),
       );
       const ranked = S.rankRepoIssuesByPriority(eligible);
       const tiers = summarizePointTiers(ranked);
@@ -724,8 +768,11 @@ async function applyTargetedIssues(payload = {}) {
       } else {
         autoPickNote = `Pool: ${ranked.length} eligible (${tiers.text})`;
         let consecutiveFailures = 0;
+        let conflictSkips = 0;
+        const MAX_CONFLICT_SKIPS = 12;
 
-        for (const issue of ranked) {
+        for (let idx = 0; idx < ranked.length; idx++) {
+          const issue = ranked[idx];
           if ((dryRun ? ready : applied) >= slotsAvailable) break;
           const num = issue.gitHubIssueNumber;
           const baseItem = {
@@ -792,12 +839,14 @@ async function applyTargetedIssues(payload = {}) {
             });
           } else if (res.status === 409) {
             skipped++;
+            conflictSkips++;
             appliedIssueIds.add(issue.id);
             items.push({
               ...baseItem,
               status: "already_applied",
               reason: "You already applied to this issue — trying next.",
             });
+            if (conflictSkips >= MAX_CONFLICT_SKIPS) break;
           } else {
             failed++;
             consecutiveFailures++;
@@ -818,24 +867,20 @@ async function applyTargetedIssues(payload = {}) {
               status: "failed",
               reason: res.error || `HTTP ${res.status}`,
             });
-            if (
-              res.status === 401 ||
-              res.status === 403 ||
-              res.status === 429 ||
-              consecutiveFailures >= 2
-            ) {
+            if (isTerminalApplyError(res) || consecutiveFailures >= 2) {
               break;
             }
           }
 
-          if (applied < slotsAvailable && delayMs > 0) {
+          if (applied < slotsAvailable && idx < ranked.length - 1 && delayMs > 0) {
             await new Promise((r) => setTimeout(r, delayMs));
           }
         }
       }
     } else {
       const issueByNumber = issueLookup;
-      for (const num of numbers) {
+      for (let idx = 0; idx < numbers.length; idx++) {
+        const num = numbers[idx];
         if (authStopped) {
           failed++;
           items.push({
@@ -877,12 +922,15 @@ async function applyTargetedIssues(payload = {}) {
           continue;
         }
 
-        if (issue.state !== "open") {
+        if (issue.state !== "open" || issue.completedAt || issue.resolvedInWave) {
           skipped++;
           items.push({
             ...baseItem,
             status: "closed",
-            reason: `Issue is ${issue.state}.`,
+            reason:
+              issue.state !== "open"
+                ? `Issue is ${issue.state}.`
+                : "Already resolved in a Wave.",
           });
           continue;
         }
@@ -1018,7 +1066,7 @@ async function applyTargetedIssues(payload = {}) {
           });
         }
 
-        if (delayMs > 0) {
+        if (!authStopped && idx < numbers.length - 1 && delayMs > 0) {
           await new Promise((r) => setTimeout(r, delayMs));
         }
       }
@@ -1079,7 +1127,15 @@ async function applyTargetedIssues(payload = {}) {
     }
     return report;
   } finally {
-    if (!dryRun) targetedRunning = false;
+    if (!dryRun) {
+      targetedRunning = false;
+      if (pendingRescan && !scanning) {
+        pendingRescan = false;
+        setTimeout(() => {
+          runScan(false);
+        }, 250);
+      }
+    }
   }
 }
 
@@ -1089,6 +1145,8 @@ function qualifies(issue) {
     issue.state === "open" &&
     !issue.prLink &&
     !issue.hasPr &&
+    !issue.completedAt &&
+    !issue.resolvedInWave &&
     Number(issue.pendingApplicationsCount || 0) === 0 &&
     !issue.assignedApplicant
   );
@@ -1097,6 +1155,10 @@ function qualifies(issue) {
 async function runScan(manual = false) {
   if (scanning) {
     return { ok: false, error: "Scan already running" };
+  }
+  if (targetedRunning) {
+    pendingRescan = true;
+    return { ok: true, queued: true, applied: 0, failed: 0, skipped: 0 };
   }
   scanning = true;
   const startedAt = Date.now();
@@ -1333,7 +1395,7 @@ async function runScan(manual = false) {
 }
 
 function triggerRescanOrQueue() {
-  if (scanning) {
+  if (scanning || targetedRunning) {
     pendingRescan = true;
     return Promise.resolve({ ok: true, queued: true });
   }

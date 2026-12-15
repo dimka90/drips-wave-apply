@@ -208,6 +208,7 @@
       if (!trimmed) {
         parsedCountPill.textContent = "Auto-pick · 200→150→100";
         parsedCountPill.classList.add("auto-pick");
+        parsedCountPill.classList.remove("warn");
         if (targetPreviewBtn) targetPreviewBtn.textContent = `Preview Top ${cap}`;
         if (targetApplyBtn) targetApplyBtn.textContent = `Auto-Apply Top ${cap}`;
         return;
@@ -215,6 +216,7 @@
 
       parsedCountPill.classList.remove("auto-pick");
       const nums = S.parseIssueNumbers(raw);
+      parsedCountPill.classList.toggle("warn", nums.length === 0);
       parsedCountPill.textContent = nums.length
         ? `${nums.length} issue${nums.length === 1 ? "" : "s"}`
         : "Invalid #s";
@@ -403,28 +405,34 @@
 
       if (targetPreviewBtn) targetPreviewBtn.disabled = true;
       if (targetApplyBtn) targetApplyBtn.disabled = true;
-      setStatus(
-        autoPick
-          ? dryRun
-            ? `Finding top-point issues (200→150→100) on ${repoInput}…`
-            : `Auto-applying to up to ${maxPerRepo} top-point issues on ${repoInput}…`
-          : dryRun
-            ? `Checking ${issueNumbers.length} issue(s) on ${repoInput}…`
-            : `Applying to ${issueNumbers.length} issue(s) on ${repoInput}…`,
-        "info",
-      );
+      let res;
+      try {
+        setStatus(
+          autoPick
+            ? dryRun
+              ? `Finding top-point issues (200→150→100) on ${repoInput}…`
+              : `Auto-applying to up to ${maxPerRepo} top-point issues on ${repoInput}…`
+            : dryRun
+              ? `Checking ${issueNumbers.length} issue(s) on ${repoInput}…`
+              : `Applying to ${issueNumbers.length} issue(s) on ${repoInput}…`,
+          "info",
+        );
 
-      const res = await S.applyTargetedIssues({
-        repoInput,
-        issueNumbers,
-        message,
-        maxPerRepo,
-        programId,
-        dryRun,
-      });
-
-      if (targetPreviewBtn) targetPreviewBtn.disabled = false;
-      if (targetApplyBtn) targetApplyBtn.disabled = false;
+        res = await S.applyTargetedIssues({
+          repoInput,
+          issueNumbers,
+          message,
+          maxPerRepo,
+          programId,
+          dryRun,
+        });
+      } catch (err) {
+        setStatus(err?.message || "Targeted apply failed.", "err");
+        return;
+      } finally {
+        if (targetPreviewBtn) targetPreviewBtn.disabled = false;
+        if (targetApplyBtn) targetApplyBtn.disabled = false;
+      }
 
       if (!res.ok) {
         setStatus(res.error || "Targeted apply failed.", "err");
