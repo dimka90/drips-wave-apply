@@ -199,6 +199,17 @@ body {
   white-space: nowrap;
 }
 
+.pill.auto-pick {
+  color: #a5b4fc;
+  background: var(--accent-soft);
+  border-color: rgba(85, 85, 255, 0.32);
+}
+
+.lbl-opt {
+  color: var(--dim);
+  font-weight: 400;
+}
+
 .link {
   background: none;
   border: none;
@@ -516,6 +527,13 @@ textarea {
   color: var(--err);
   background: var(--err-soft);
   border-color: rgba(248, 113, 113, 0.26);
+}
+
+.report-note {
+  font-size: 11px;
+  color: var(--muted);
+  margin: -2px 0 7px;
+  line-height: 1.35;
 }
 
 .report-list {

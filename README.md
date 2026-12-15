@@ -5,8 +5,10 @@ Chrome MV3 extension for **Contributors and Maintainers** on [Drips Wave](https:
 ## Features
 
 ### Contributor Workspace
-- **Targeted Apply (Repo + Issue #s):** Paste any approved repo (`owner/repo` or GitHub URL) and specific issue numbers (`200, 300, 400`, `#1254-1257`, or pasted GitHub issue URLs).
-  - **Preview before applying:** Resolves each issue number to its live Drips issue, showing title, points, and whether it's open, already applied, assigned, or closed.
+- **Repo Apply (Targeted #s or Auto-Pick Top Points):** Paste any approved repo (`owner/repo` or GitHub URL) and either:
+  - Enter specific issue numbers (`200, 300, 400`, `#1254-1257`, or pasted GitHub issue URLs), **or**
+  - Leave **Issue numbers** blank to **auto-pick up to 4 open issues** (prioritizing **200 pts → 150 pts → 100 pts**, with 0-applicant issues first).
+  - **Preview before applying:** Resolves each issue to its live Drips issue, showing title, points, and whether it's open, already applied, assigned, or closed.
   - **Per-repo cap & global quota:** Automatically enforces Drips's per-repo limit (default 4 pending applications per repo) and global application limit (e.g. 15 slots).
   - **Live Report Card + 1-click Copy Summary:** Shows Applied / Skipped / Failed status per issue with clickable Drips links, points badges, and a copyable summary (persisted across sidebar reopens).
 - **Live Quota & Active Applications:** Track global slots, per-repo pending counts, and withdraw applications in one click.

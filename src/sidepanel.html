@@ -28,11 +28,11 @@
 
       <!-- ===================== CONTRIBUTOR VIEW ===================== -->
       <div id="viewContributor" class="view">
-        <!-- Hero: Targeted Repo + Issue # Apply -->
+        <!-- Hero: Targeted Repo + Issue # Apply (or Auto-Pick top points) -->
         <section class="card card-hero">
           <div class="card-head">
-            <strong>Targeted Apply (Repo + Issue #s)</strong>
-            <span class="pill" id="parsedCountPill">0 issues</span>
+            <strong>Repo Apply</strong>
+            <span class="pill auto-pick" id="parsedCountPill">Auto-pick · 200→150→100</span>
           </div>
 
           <label class="lbl" for="targetRepo">Repository</label>
@@ -48,12 +48,12 @@
 
           <div class="split-row">
             <div class="split-main">
-              <label class="lbl" for="targetIssues">Issue numbers</label>
+              <label class="lbl" for="targetIssues">Issue numbers <span class="lbl-opt">(optional)</span></label>
               <input
                 type="text"
                 id="targetIssues"
                 class="inp"
-                placeholder="e.g. 200, 300, 400 or 1254-1257"
+                placeholder="Blank = auto-pick 200→150→100 pts, or #s"
                 autocomplete="off"
                 spellcheck="false"
               />
@@ -80,8 +80,8 @@
           <textarea id="message" spellcheck="false" placeholder="Write your application note (min 10 chars)..."></textarea>
 
           <div class="row">
-            <button type="button" class="btn" id="targetPreviewBtn">Preview</button>
-            <button type="button" class="btn primary" id="targetApplyBtn">Apply Issues</button>
+            <button type="button" class="btn" id="targetPreviewBtn">Preview Top 4</button>
+            <button type="button" class="btn primary" id="targetApplyBtn">Auto-Apply Top 4</button>
             <button type="button" class="btn ghost-btn" id="saveBtn" title="Save message as default">Save</button>
           </div>
 

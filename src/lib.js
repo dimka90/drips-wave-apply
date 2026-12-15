@@ -203,10 +203,47 @@
     }
   }
 
+  function getIssuePoints(issue) {
+    if (!issue) return 0;
+    if (
+      issue.points !== null &&
+      issue.points !== undefined &&
+      Number.isFinite(Number(issue.points))
+    ) {
+      return Number(issue.points);
+    }
+    return complexityToPoints(issue.complexity);
+  }
+
+  // Ranks open eligible issues for repo-only auto-pick:
+  // 1) Highest points first (200 -> 150 -> 100)
+  // 2) Fewest existing applicants first (0 applicants before contested issues)
+  // 3) Newest createdAt first, then higher gitHubIssueNumber
+  function rankRepoIssuesByPriority(issues) {
+    return [...(issues || [])].sort((a, b) => {
+      const ptsDiff = getIssuePoints(b) - getIssuePoints(a);
+      if (ptsDiff !== 0) return ptsDiff;
+      const appDiff =
+        Number(a?.pendingApplicationsCount || 0) -
+        Number(b?.pendingApplicationsCount || 0);
+      if (appDiff !== 0) return appDiff;
+      const tA = a?.createdAt ? Date.parse(a.createdAt) || 0 : 0;
+      const tB = b?.createdAt ? Date.parse(b.createdAt) || 0 : 0;
+      if (tB !== tA) return tB - tA;
+      return Number(b?.gitHubIssueNumber || 0) - Number(a?.gitHubIssueNumber || 0);
+    });
+  }
+
   function formatApplyReportText(report) {
     if (!report) return "";
     const repoName = report.repo?.fullName || report.repoInput || "Unknown repo";
-    const modeLabel = report.dryRun ? "Preview" : "Apply Report";
+    const modeLabel = report.dryRun
+      ? report.autoPick
+        ? "Auto-Pick Preview"
+        : "Preview"
+      : report.autoPick
+        ? "Auto-Pick Report"
+        : "Apply Report";
     const s = report.summary || {};
     const lines = [
       `Drips Wave ${modeLabel} — ${repoName}`,
@@ -218,8 +255,11 @@
         (report.quotaAfter
           ? ` | Quota: ${report.quotaAfter.used}/${report.quotaAfter.limit} (${report.quotaAfter.remaining} left)`
           : ""),
-      "",
     ];
+    if (report.autoPickNote) {
+      lines.push(`Note: ${report.autoPickNote}`);
+    }
+    lines.push("");
 
     const tagMap = {
       applied: "APPLIED",
@@ -501,6 +541,8 @@
     parseIssueNumbers,
     complexityToPoints,
     complexityLabel,
+    getIssuePoints,
+    rankRepoIssuesByPriority,
     formatApplyReportText,
     apiBase,
     getSettings,

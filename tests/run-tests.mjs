@@ -990,6 +990,209 @@ test("council fixes: replyAsync rejection safety, repo approval check, narrowed 
   assert.ok(offlineRes.error.includes("Wave program"), "Expected clean error reply on thrown ensureProgramId");
 });
 
+test("repo-only Auto-Pick prioritizes 200->150->100 pts (fewest applicants first), falls back when no 200-pt exist, and guards invalid #s", async () => {
+  // 1. Pure ranking helper
+  const ranked = S.rankRepoIssuesByPriority([
+    { gitHubIssueNumber: 1, points: 100, pendingApplicationsCount: 0, createdAt: "2026-12-15T10:00:00Z" },
+    { gitHubIssueNumber: 2, points: 200, pendingApplicationsCount: 3, createdAt: "2026-12-15T12:00:00Z" },
+    { gitHubIssueNumber: 3, points: null, complexity: "large", pendingApplicationsCount: 0, createdAt: "2026-12-15T09:00:00Z" },
+    { gitHubIssueNumber: 4, points: 150, pendingApplicationsCount: 0, createdAt: "2026-12-15T11:00:00Z" },
+    { gitHubIssueNumber: 5, points: 200, pendingApplicationsCount: 0, createdAt: "2026-12-15T13:00:00Z" },
+  ]);
+  assert.deepEqual(
+    ranked.map((i) => i.gitHubIssueNumber),
+    [5, 3, 2, 4, 1],
+    "Expected 200(0 apps, newest) -> 200(0 apps) -> 200(3 apps) -> 150 -> 100",
+  );
+
+  // 2. End-to-end Auto-Pick with mixed 200/150/100 pool + mid-batch 409 fallthrough
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+  const repoId = "repo-auto-pick-1";
+  let lastQueryParams = null;
+  let currentMode = "mixed"; // "mixed" | "no200" | "fullcap"
+  const postedIds = [];
+
+  const mixedPool = [
+    // Ineligible rows that must be filtered out
+    { id: "10000000-0000-0000-0000-000000000090", gitHubIssueNumber: 90, title: "Already applied", state: "open", points: 200, pendingApplicationsCount: 0, assignedApplicant: null, prLink: null },
+    { id: "10000000-0000-0000-0000-000000000091", gitHubIssueNumber: 91, title: "Assigned 200", state: "open", points: 200, pendingApplicationsCount: 0, assignedApplicant: { gitHubUsername: "bob" }, prLink: null },
+    { id: "10000000-0000-0000-0000-000000000092", gitHubIssueNumber: 92, title: "Has PR 200", state: "open", points: 200, pendingApplicationsCount: 0, assignedApplicant: null, hasPr: true },
+    // Eligible pool: 2x200, 1x150, 3x100
+    { id: "10000000-0000-0000-0000-000000000201", gitHubIssueNumber: 201, title: "High contested", state: "open", points: 200, complexity: "large", pendingApplicationsCount: 2, assignedApplicant: null, prLink: null },
+    { id: "10000000-0000-0000-0000-000000000200", gitHubIssueNumber: 200, title: "High fresh", state: "open", points: 200, complexity: "large", pendingApplicationsCount: 0, assignedApplicant: null, prLink: null },
+    { id: "10000000-0000-0000-0000-000000000150", gitHubIssueNumber: 150, title: "Medium fresh", state: "open", points: 150, complexity: "medium", pendingApplicationsCount: 0, assignedApplicant: null, prLink: null },
+    { id: "10000000-0000-0000-0000-000000000101", gitHubIssueNumber: 101, title: "Small contested", state: "open", points: 100, complexity: "small", pendingApplicationsCount: 4, assignedApplicant: null, prLink: null },
+    { id: "10000000-0000-0000-0000-000000000100", gitHubIssueNumber: 100, title: "Small fresh", state: "open", points: 100, complexity: "small", pendingApplicationsCount: 0, assignedApplicant: null, prLink: null },
+    { id: "10000000-0000-0000-0000-000000000102", gitHubIssueNumber: 102, title: "Small 1-app", state: "open", points: 100, complexity: "small", pendingApplicationsCount: 1, assignedApplicant: null, prLink: null },
+  ];
+
+  const no200Pool = [
+    { id: "20000000-0000-0000-0000-000000000151", gitHubIssueNumber: 151, title: "Med 1", state: "open", points: 150, complexity: "medium", pendingApplicationsCount: 0, assignedApplicant: null, prLink: null },
+    { id: "20000000-0000-0000-0000-000000000101", gitHubIssueNumber: 101, title: "Small A", state: "open", points: 100, complexity: "small", pendingApplicationsCount: 0, assignedApplicant: null, prLink: null },
+    { id: "20000000-0000-0000-0000-000000000102", gitHubIssueNumber: 102, title: "Small B", state: "open", points: 100, complexity: "small", pendingApplicationsCount: 1, assignedApplicant: null, prLink: null },
+    { id: "20000000-0000-0000-0000-000000000103", gitHubIssueNumber: 103, title: "Small C", state: "open", points: 100, complexity: "small", pendingApplicationsCount: 3, assignedApplicant: null, prLink: null },
+  ];
+
+  const { send, localStore } = bootMockWorker(async (url, opts = {}) => {
+    const u = new URL(url);
+    const p = u.pathname;
+    if (p === `/api/wave-programs/${pid}/repos/applications`) {
+      return jsonResponse({
+        data: [
+          {
+            id: "wpr-ap",
+            waveProgramId: pid,
+            status: "approved",
+            issueCount: 12,
+            pointsUsed: 400,
+            pointsBudget: 20000,
+            pointsRemaining: 19600,
+            userApplicationsUsed: currentMode === "fullcap" ? 4 : currentMode === "no200" ? 1 : 0,
+            userApplicationsLimit: 4,
+            userApplicationsRemaining: currentMode === "fullcap" ? 0 : currentMode === "no200" ? 3 : 4,
+            repo: {
+              id: repoId,
+              gitHubRepoName: "open-wave-repo",
+              gitHubRepoFullName: "stellar-org/open-wave-repo",
+            },
+          },
+        ],
+      });
+    }
+    if (p === `/api/wave-programs/${pid}/quotas/applications/details`) {
+      const existingApps =
+        currentMode === "mixed"
+          ? [
+              {
+                id: "app-90",
+                countsTowardQuota: false,
+                issue: {
+                  id: "10000000-0000-0000-0000-000000000090",
+                  repo: { gitHubRepoFullName: "stellar-org/open-wave-repo" },
+                },
+              },
+            ]
+          : [];
+      return jsonResponse({
+        used: postedIds.length,
+        limit: 15,
+        remaining: 15 - postedIds.length,
+        applications: existingApps,
+      });
+    }
+    if (p === "/api/issues") {
+      lastQueryParams = Object.fromEntries(u.searchParams.entries());
+      return jsonResponse({
+        data: currentMode === "no200" ? no200Pool : mixedPool,
+        pagination: { hasNextPage: false },
+      });
+    }
+    if (p.endsWith("/applications") && opts.method === "POST") {
+      const m = p.match(/\/issues\/([^/]+)\/applications$/);
+      const id = m[1];
+      // Simulate 409 conflict on #201 so auto-pick must fall through to fill all 4 slots!
+      if (id === "10000000-0000-0000-0000-000000000201") {
+        return jsonResponse({ error: "Already applied" }, 409);
+      }
+      postedIds.push(id);
+      return jsonResponse({ id: "ap-" + postedIds.length, status: "pending" }, 201);
+    }
+    return jsonResponse({}, 404);
+  });
+
+  // Invalid non-empty text must NOT trigger auto-pick
+  const invalidRes = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/open-wave-repo",
+    issueNumbers: "not-a-number",
+    message: "Hello maintainer, please assign me.",
+    programId: pid,
+    dryRun: true,
+  });
+  assert.equal(invalidRes.ok, false);
+  assert.ok(invalidRes.error.includes("No valid issue numbers"));
+
+  // Dry-run Preview with empty issueNumbers picks top 4: #200 (200), #201 (200), #150 (150), #100 (100)
+  const preview = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/open-wave-repo",
+    issueNumbers: [],
+    message: "Hello maintainer, please assign me.",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: true,
+  });
+  assert.equal(preview.ok, true);
+  assert.equal(preview.autoPick, true);
+  assert.equal(lastQueryParams.sortBy, "points");
+  assert.equal(lastQueryParams.sortOrder, "desc");
+  assert.equal(preview.summary.ready, 4);
+  assert.deepEqual(
+    Array.from(preview.items, (i) => i.issueNumber),
+    [200, 201, 150, 100],
+    "Expected Preview to prioritize 200(0 apps) -> 200(2 apps) -> 150 -> 100(0 apps)",
+  );
+  assert.equal(postedIds.length, 0);
+
+  // Live Auto-Pick: #201 returns 409, so it seamlessly advances to #102 to fill all 4 slots!
+  const live = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/open-wave-repo",
+    issueNumbers: "",
+    message: "Hello maintainer, please assign me.",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: false,
+  });
+  assert.equal(live.ok, true);
+  assert.equal(live.autoPick, true);
+  assert.equal(live.summary.applied, 4);
+  assert.equal(live.summary.skipped, 1);
+  assert.deepEqual(
+    Array.from(live.items.filter((i) => i.status === "applied"), (i) => i.issueNumber),
+    [200, 150, 100, 102],
+  );
+  assert.ok(localStore.lastTargetedReport?.autoPick);
+  const txt = S.formatApplyReportText(live);
+  assert.ok(txt.includes("Auto-Pick Report"));
+  assert.ok(txt.includes("2×200, 1×150, 3×100 pts"));
+
+  // Case B: Repo with ZERO 200-pt issues + 1 existing pending app -> falls back to 150 then 100 (3 slots)
+  currentMode = "no200";
+  postedIds.length = 0;
+  const fallbackRes = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/open-wave-repo",
+    message: "Hello maintainer, please assign me.",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: false,
+  });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.summary.applied, 3);
+  assert.deepEqual(
+    Array.from(fallbackRes.items, (i) => i.issueNumber),
+    [151, 101, 102],
+    "Expected fallback to 150 first, then 100 (fewest applicants first), respecting 1/4 already used",
+  );
+
+  // Case D: Repo cap already 4/4 -> returns clean informative note and 0 posts
+  currentMode = "fullcap";
+  postedIds.length = 0;
+  const cappedRes = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/open-wave-repo",
+    message: "Hello maintainer, please assign me.",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: false,
+  });
+  assert.equal(cappedRes.ok, true);
+  assert.equal(cappedRes.summary.applied, 0);
+  assert.ok(cappedRes.autoPickNote.includes("4/4"));
+  assert.equal(postedIds.length, 0);
+});
+
 console.log("Running Drips Wave Apply test suite...\n");
 for (const { name, fn } of queue) {
   await fn();

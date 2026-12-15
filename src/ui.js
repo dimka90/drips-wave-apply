@@ -199,8 +199,27 @@
     function updateParsedIssueCount() {
       if (!targetIssuesEl || !parsedCountPill) return;
       const raw = targetIssuesEl.value;
+      const trimmed = raw.trim();
+      const cap = Math.max(
+        1,
+        Math.min(20, Number(targetMaxPerRepoEl?.value) || 4),
+      );
+
+      if (!trimmed) {
+        parsedCountPill.textContent = "Auto-pick · 200→150→100";
+        parsedCountPill.classList.add("auto-pick");
+        if (targetPreviewBtn) targetPreviewBtn.textContent = `Preview Top ${cap}`;
+        if (targetApplyBtn) targetApplyBtn.textContent = `Auto-Apply Top ${cap}`;
+        return;
+      }
+
+      parsedCountPill.classList.remove("auto-pick");
       const nums = S.parseIssueNumbers(raw);
-      parsedCountPill.textContent = `${nums.length} issue${nums.length === 1 ? "" : "s"}`;
+      parsedCountPill.textContent = nums.length
+        ? `${nums.length} issue${nums.length === 1 ? "" : "s"}`
+        : "Invalid #s";
+      if (targetPreviewBtn) targetPreviewBtn.textContent = "Preview";
+      if (targetApplyBtn) targetApplyBtn.textContent = "Apply Issues";
 
       // Auto-fill Repo if user pasted full GitHub issue URLs and Repo field is empty
       if (targetRepoEl && !targetRepoEl.value.trim()) {
@@ -225,7 +244,7 @@
         chip.addEventListener("click", () => {
           if (targetRepoEl) {
             targetRepoEl.value = fav.fullName;
-            targetIssuesEl?.focus();
+            updateParsedIssueCount();
           }
         });
         favChipsEl.appendChild(chip);
@@ -238,8 +257,14 @@
       reportCard.classList.remove("hidden");
 
       const repoName = report.repo?.fullName || report.repoInput || "Repository";
-      reportRepoTitle.textContent =
-        (report.dryRun ? "Preview · " : "") + repoName;
+      const prefix = report.dryRun
+        ? report.autoPick
+          ? "Auto-Pick Preview · "
+          : "Preview · "
+        : report.autoPick
+          ? "Auto-Pick · "
+          : "";
+      reportRepoTitle.textContent = prefix + repoName;
 
       const metaParts = [];
       if (report.repo?.pointsRemaining !== null && report.repo?.pointsRemaining !== undefined) {
@@ -268,6 +293,9 @@
         b.textContent = label;
         reportBadges.appendChild(b);
       };
+      if (report.autoPick) {
+        addBadge("200→150→100", "info");
+      }
       if (report.dryRun) {
         addBadge(`${s.ready || 0} Ready`, "info");
       } else {
@@ -283,6 +311,12 @@
       }
 
       reportList.textContent = "";
+      if (report.autoPickNote) {
+        const noteEl = document.createElement("div");
+        noteEl.className = "report-note";
+        noteEl.textContent = report.autoPickNote;
+        reportList.appendChild(noteEl);
+      }
       for (const item of report.items || []) {
         const row = document.createElement("div");
         row.className = "report-row";
@@ -333,7 +367,8 @@
       if (!targetRepoEl || !targetIssuesEl) return;
       const repoInput = targetRepoEl.value.trim();
       const rawNums = targetIssuesEl.value.trim();
-      const issueNumbers = S.parseIssueNumbers(rawNums);
+      const autoPick = !rawNums;
+      const issueNumbers = autoPick ? [] : S.parseIssueNumbers(rawNums);
       const maxPerRepo = Math.max(
         1,
         Math.min(20, Number(targetMaxPerRepoEl?.value) || 4),
@@ -343,9 +378,9 @@
       if (!repoInput) {
         return setStatus("Enter a repository (owner/repo or GitHub URL).", "err");
       }
-      if (!issueNumbers.length) {
+      if (!autoPick && !issueNumbers.length) {
         return setStatus(
-          "Enter at least one issue number (e.g. 200, 300, 400 or 1254-1257).",
+          "No valid issue numbers found. Enter numbers (e.g. 200, 300) or clear the field to auto-pick top-point issues.",
           "err",
         );
       }
@@ -369,9 +404,13 @@
       if (targetPreviewBtn) targetPreviewBtn.disabled = true;
       if (targetApplyBtn) targetApplyBtn.disabled = true;
       setStatus(
-        dryRun
-          ? `Checking ${issueNumbers.length} issue(s) on ${repoInput}…`
-          : `Applying to ${issueNumbers.length} issue(s) on ${repoInput}…`,
+        autoPick
+          ? dryRun
+            ? `Finding top-point issues (200→150→100) on ${repoInput}…`
+            : `Auto-applying to up to ${maxPerRepo} top-point issues on ${repoInput}…`
+          : dryRun
+            ? `Checking ${issueNumbers.length} issue(s) on ${repoInput}…`
+            : `Applying to ${issueNumbers.length} issue(s) on ${repoInput}…`,
         "info",
       );
 
@@ -396,12 +435,16 @@
       const s = res.summary || {};
       if (dryRun) {
         setStatus(
-          `Preview done: ${s.ready || 0} ready, ${s.skipped || 0} skipped.`,
+          res.autoPick && !(s.ready > 0) && res.autoPickNote
+            ? res.autoPickNote
+            : `Preview done: ${s.ready || 0} ready, ${s.skipped || 0} skipped.`,
           "info",
         );
       } else {
         setStatus(
-          `Finished: ${s.applied || 0} applied, ${s.skipped || 0} skipped, ${s.failed || 0} failed.`,
+          res.autoPick && !(s.applied > 0) && !s.failed && res.autoPickNote
+            ? res.autoPickNote
+            : `Finished: ${s.applied || 0} applied, ${s.skipped || 0} skipped, ${s.failed || 0} failed.`,
           s.failed ? "err" : "ok",
         );
         await Promise.all([renderQuota(), renderHistory(), renderAuto()]);
@@ -409,6 +452,7 @@
     }
 
     targetIssuesEl?.addEventListener("input", updateParsedIssueCount);
+    targetMaxPerRepoEl?.addEventListener("input", updateParsedIssueCount);
     targetPreviewBtn?.addEventListener("click", () => runTargeted(true));
     targetApplyBtn?.addEventListener("click", () => runTargeted(false));
 
@@ -466,6 +510,7 @@
       if (targetMaxPerRepoEl) {
         targetMaxPerRepoEl.value = String(settings.maxPerRepo || 4);
       }
+      updateParsedIssueCount();
 
       await refreshActiveTabContext();
       renderFavoriteChips();

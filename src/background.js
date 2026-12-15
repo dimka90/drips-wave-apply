@@ -505,6 +505,54 @@ async function lookupIssuesByNumbersBatch(
   return byNumber;
 }
 
+async function fetchRepoOpenIssues(programId, repoId, minNeeded = 4) {
+  const seen = new Set();
+  const issues = [];
+  const basePath =
+    `/issues?limit=100&waveProgramId=${encodeURIComponent(programId)}` +
+    `&repoId=${encodeURIComponent(repoId)}` +
+    `&state=open&applicantAssigned=false&hasPr=false&sortBy=points&sortOrder=desc`;
+
+  let lastErr = null;
+  for (let page = 1; page <= 3; page++) {
+    const res = await apiGet(`${basePath}&page=${page}`);
+    if (!res.ok) {
+      lastErr = res;
+      break;
+    }
+    const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+    for (const row of rows) {
+      if (!row?.id || seen.has(row.id)) continue;
+      seen.add(row.id);
+      issues.push(row);
+    }
+    const hasNext = Boolean(res.data?.pagination?.hasNextPage);
+    if (!hasNext || rows.length === 0) break;
+    const lastPts = S.getIssuePoints(rows[rows.length - 1]);
+    if (issues.length >= Math.max(20, minNeeded * 3) && lastPts < 200) break;
+  }
+
+  if (!issues.length && lastErr) {
+    return { ok: false, status: lastErr.status, error: lastErr.error };
+  }
+  return { ok: true, issues };
+}
+
+function summarizePointTiers(issues) {
+  const counts = new Map();
+  for (const issue of issues || []) {
+    const pts = S.getIssuePoints(issue);
+    counts.set(pts, (counts.get(pts) || 0) + 1);
+  }
+  const entries = [...counts.entries()].sort((a, b) => b[0] - a[0]);
+  const tierCounts = {};
+  for (const [pts, cnt] of entries) {
+    tierCounts[pts] = cnt;
+  }
+  const text = entries.map(([pts, cnt]) => `${cnt}×${pts}`).join(", ");
+  return { tierCounts, text: text ? `${text} pts` : "" };
+}
+
 async function applyTargetedIssues(payload = {}) {
   const {
     repoInput,
@@ -519,13 +567,20 @@ async function applyTargetedIssues(payload = {}) {
     return { ok: false, error: "A targeted apply batch is already running." };
   }
 
-  const numbers = Array.isArray(rawNumbers)
-    ? rawNumbers.map(Number).filter((n) => Number.isInteger(n) && n > 0)
-    : S.parseIssueNumbers(rawNumbers);
-  if (!numbers.length) {
+  const hasRawNumbers = Array.isArray(rawNumbers)
+    ? rawNumbers.length > 0
+    : Boolean(String(rawNumbers ?? "").trim());
+  const numbers = hasRawNumbers
+    ? Array.isArray(rawNumbers)
+      ? rawNumbers.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+      : S.parseIssueNumbers(rawNumbers)
+    : [];
+  const autoPick = !hasRawNumbers;
+  if (hasRawNumbers && !numbers.length) {
     return {
       ok: false,
-      error: "Enter at least one issue number (e.g. 200, 300, 400 or 1254-1257).",
+      error:
+        "No valid issue numbers found. Enter numbers (e.g. 200, 300, 400) or leave Issue numbers blank to auto-pick top-point issues.",
     };
   }
 
@@ -570,12 +625,14 @@ async function applyTargetedIssues(payload = {}) {
       Math.min(20, Number(rawMaxPerRepo) || Number(settings.maxPerRepo) || 4),
     );
 
-    // Fetch live quota AND resolve all requested issue numbers concurrently
-    const [quotaBefore, issueByNumber] = await Promise.all([
+    // Fetch live quota AND either specific issue #s OR all open Wave issues for Auto-Pick
+    const [quotaBefore, issueLookup] = await Promise.all([
       getQuotaDetails(pid),
-      lookupIssuesByNumbersBatch(pid, repo.repoId, numbers, {
-        includeBacklog: false,
-      }),
+      autoPick
+        ? fetchRepoOpenIssues(pid, repo.repoId, maxPerRepo)
+        : lookupIssuesByNumbersBatch(pid, repo.repoId, numbers, {
+            includeBacklog: false,
+          }),
     ]);
 
     if (!quotaBefore.ok && !dryRun) {
@@ -584,6 +641,14 @@ async function applyTargetedIssues(payload = {}) {
         status: quotaBefore.status,
         error:
           quotaBefore.error || "Could not read your Drips quota — sign in first.",
+      };
+    }
+    if (autoPick && !issueLookup.ok) {
+      return {
+        ok: false,
+        status: issueLookup.status,
+        error:
+          issueLookup.error || "Could not fetch open Wave issues for this repo.",
       };
     }
     if (quotaBefore.ok) await saveQuotaSnapshot(quotaBefore);
@@ -615,241 +680,399 @@ async function applyTargetedIssues(payload = {}) {
     let skipped = 0;
     let failed = 0;
     let authStopped = false;
+    let poolStats = null;
+    let autoPickNote = null;
     const delayMs = Number(settings.bulkDelayMs) || 400;
 
-    for (const num of numbers) {
-      if (authStopped) {
-        failed++;
-        items.push({
-          issueNumber: num,
-          status: "failed",
-          reason: "Stopped due to authorization error.",
-        });
-        continue;
-      }
-
-      const issue = issueByNumber.get(num) || null;
-
-      if (!issue) {
-        skipped++;
-        items.push({
-          issueNumber: num,
-          status: "not_found",
-          reason: "Not found in this Wave for this repo.",
-        });
-        continue;
-      }
-
-    const baseItem = {
-      issueNumber: num,
-      issueId: issue.id,
-      title: issue.title || `Issue #${num}`,
-      points: issue.points ?? S.complexityToPoints(issue.complexity),
-      complexity: issue.complexity || null,
-      pendingApplicationsCount: Number(issue.pendingApplicationsCount || 0),
-    };
-
-    if (appliedIssueIds.has(issue.id)) {
-      skipped++;
-      items.push({
-        ...baseItem,
-        status: "already_applied",
-        reason: "Already in your active applications.",
-      });
-      continue;
-    }
-
-    if (issue.state !== "open") {
-      skipped++;
-      items.push({
-        ...baseItem,
-        status: "closed",
-        reason: `Issue is ${issue.state}.`,
-      });
-      continue;
-    }
-
-    if (issue.assignedApplicant) {
-      skipped++;
-      const assignee = issue.assignedApplicant.gitHubUsername || "another contributor";
-      items.push({
-        ...baseItem,
-        status: "already_assigned",
-        reason: `Already assigned to @${assignee}.`,
-      });
-      continue;
-    }
-
-    if (issue.prLink || issue.hasPr) {
-      skipped++;
-      items.push({
-        ...baseItem,
-        status: "has_pr",
-        reason: "Already has a linked PR.",
-      });
-      continue;
-    }
-
-    if (repoUsed >= effectiveMaxPerRepo) {
-      skipped++;
-      items.push({
-        ...baseItem,
-        status: "repo_cap_reached",
-        reason: `Per-repo limit reached (${repoUsed}/${effectiveMaxPerRepo}).`,
-      });
-      continue;
-    }
-
-    if (orgRemaining !== null && orgRemaining <= 0) {
-      skipped++;
-      items.push({
-        ...baseItem,
-        status: "repo_cap_reached",
-        reason: "Per-org application limit reached for this repo's org.",
-      });
-      continue;
-    }
-
-    if (globalRemaining !== null && globalRemaining <= 0) {
-      skipped++;
-      items.push({
-        ...baseItem,
-        status: "quota_full",
-        reason: `Global application limit reached (${globalLimit}/${globalLimit}).`,
-      });
-      continue;
-    }
-
-    if (dryRun) {
-      ready++;
-      repoUsed++;
-      if (orgRemaining !== null) orgRemaining--;
-      if (globalRemaining !== null) globalRemaining--;
-      items.push({
-        ...baseItem,
-        status: "ready",
-        reason:
-          baseItem.pendingApplicationsCount > 0
-            ? `${baseItem.pendingApplicationsCount} existing applicant(s)`
-            : "Open · 0 applicants",
-      });
-      continue;
-    }
-
-    const res = await applyToIssue(issue.id, message, pid);
-    if (res.ok) {
-      applied++;
-      repoUsed++;
-      appliedIssueIds.add(issue.id);
-      if (orgRemaining !== null) orgRemaining--;
-      if (globalRemaining !== null) globalRemaining--;
-      await S.markAutoApplied(issue.id);
-      await S.pushHistory({
-        issueId: issue.id,
-        issueNumber: num,
-        programId: pid,
-        message,
-        source: "targeted",
-        ok: true,
-        status: res.status,
-        title: baseItem.title,
-        repo: repo.fullName,
-        points: baseItem.points,
-      });
-      await S.pushAutoLog({
-        kind: "applied",
-        issueId: issue.id,
-        title: `#${num} ${baseItem.title}`,
-        repo: repo.fullName,
-        status: res.status,
-        manual: true,
-      });
-      items.push({
-        ...baseItem,
-        status: "applied",
-        reason: "",
-      });
-    } else if (res.status === 409) {
-      skipped++;
-      appliedIssueIds.add(issue.id);
-      items.push({
-        ...baseItem,
-        status: "already_applied",
-        reason: "You already applied to this issue.",
-      });
-    } else {
-      failed++;
-      if (res.status === 401 || res.status === 403) authStopped = true;
-      await S.pushHistory({
-        issueId: issue.id,
-        issueNumber: num,
-        programId: pid,
-        message,
-        source: "targeted",
-        ok: false,
-        status: res.status,
-        error: res.error,
-        title: baseItem.title,
-        repo: repo.fullName,
-      });
-      items.push({
-        ...baseItem,
-        status: "failed",
-        reason: res.error || `HTTP ${res.status}`,
-      });
-    }
-
-    if (delayMs > 0) {
-      await new Promise((r) => setTimeout(r, delayMs));
-    }
-  }
-
-  let quotaAfter = quotaBefore.ok
-    ? {
-        used: quotaBefore.used,
-        limit: quotaBefore.limit,
-        remaining: quotaBefore.remaining,
-      }
-    : null;
-
-  if (!dryRun && applied > 0) {
-    const refreshed = await getQuotaDetails(pid);
-    if (refreshed.ok) {
-      await saveQuotaSnapshot(refreshed);
-      quotaAfter = {
-        used: refreshed.used,
-        limit: refreshed.limit,
-        remaining: refreshed.remaining,
+    if (autoPick) {
+      const eligible = (issueLookup.issues || []).filter(
+        (issue) =>
+          issue &&
+          issue.id &&
+          issue.state === "open" &&
+          !issue.assignedApplicant &&
+          !issue.prLink &&
+          !issue.hasPr &&
+          !appliedIssueIds.has(issue.id),
+      );
+      const ranked = S.rankRepoIssuesByPriority(eligible);
+      const tiers = summarizePointTiers(ranked);
+      poolStats = {
+        totalOpen: (issueLookup.issues || []).length,
+        eligibleCount: ranked.length,
+        tierCounts: tiers.tierCounts,
       };
-    }
-  }
 
-    const report = {
-      ok: true,
-      dryRun,
-      programId: pid,
-      repoInput: String(repoInput || ""),
-      repo,
-      maxPerRepo: effectiveMaxPerRepo,
-      repoPendingAfter: repoUsed,
-    summary: {
-      total: numbers.length,
-      applied,
-      ready,
-      skipped,
-      failed,
-    },
-    quotaBefore: quotaBefore.ok
+      const repoSlotsLeft = Math.max(0, effectiveMaxPerRepo - repoUsed);
+      let slotsAvailable = repoSlotsLeft;
+      if (orgRemaining !== null) {
+        slotsAvailable = Math.min(slotsAvailable, Math.max(0, orgRemaining));
+      }
+      if (globalRemaining !== null) {
+        slotsAvailable = Math.min(slotsAvailable, Math.max(0, globalRemaining));
+      }
+
+      if (repoSlotsLeft <= 0) {
+        autoPickNote = `Per-repo limit already reached (${repoUsed}/${effectiveMaxPerRepo}).`;
+      } else if (orgRemaining !== null && orgRemaining <= 0) {
+        autoPickNote = "Per-org application limit reached for this repo's org.";
+      } else if (globalRemaining !== null && globalRemaining <= 0) {
+        autoPickNote = `Global application limit reached (${globalLimit}/${globalLimit}).`;
+      } else if (!ranked.length) {
+        autoPickNote =
+          "No eligible open unassigned issues available in this repo.";
+      } else {
+        autoPickNote = `Pool: ${ranked.length} eligible (${tiers.text})`;
+        let consecutiveFailures = 0;
+
+        for (const issue of ranked) {
+          if ((dryRun ? ready : applied) >= slotsAvailable) break;
+          const num = issue.gitHubIssueNumber;
+          const baseItem = {
+            issueNumber: num,
+            issueId: issue.id,
+            title: issue.title || `Issue #${num}`,
+            points: S.getIssuePoints(issue),
+            complexity: issue.complexity || null,
+            pendingApplicationsCount: Number(issue.pendingApplicationsCount || 0),
+          };
+
+          if (dryRun) {
+            ready++;
+            repoUsed++;
+            if (orgRemaining !== null) orgRemaining--;
+            if (globalRemaining !== null) globalRemaining--;
+            items.push({
+              ...baseItem,
+              status: "ready",
+              reason:
+                baseItem.pendingApplicationsCount > 0
+                  ? `${baseItem.pendingApplicationsCount} existing applicant(s)`
+                  : "Open · 0 applicants",
+            });
+            continue;
+          }
+
+          const res = await applyToIssue(issue.id, message, pid);
+          if (res.ok) {
+            applied++;
+            repoUsed++;
+            consecutiveFailures = 0;
+            appliedIssueIds.add(issue.id);
+            if (orgRemaining !== null) orgRemaining--;
+            if (globalRemaining !== null) globalRemaining--;
+            await S.markAutoApplied(issue.id);
+            await S.pushHistory({
+              issueId: issue.id,
+              issueNumber: num,
+              programId: pid,
+              message,
+              source: "auto_pick",
+              ok: true,
+              status: res.status,
+              title: baseItem.title,
+              repo: repo.fullName,
+              points: baseItem.points,
+            });
+            await S.pushAutoLog({
+              kind: "applied",
+              issueId: issue.id,
+              title: `#${num} ${baseItem.title}`,
+              repo: repo.fullName,
+              status: res.status,
+              manual: true,
+            });
+            items.push({
+              ...baseItem,
+              status: "applied",
+              reason:
+                baseItem.pendingApplicationsCount > 0
+                  ? `${baseItem.pendingApplicationsCount} existing applicant(s)`
+                  : "",
+            });
+          } else if (res.status === 409) {
+            skipped++;
+            appliedIssueIds.add(issue.id);
+            items.push({
+              ...baseItem,
+              status: "already_applied",
+              reason: "You already applied to this issue — trying next.",
+            });
+          } else {
+            failed++;
+            consecutiveFailures++;
+            await S.pushHistory({
+              issueId: issue.id,
+              issueNumber: num,
+              programId: pid,
+              message,
+              source: "auto_pick",
+              ok: false,
+              status: res.status,
+              error: res.error,
+              title: baseItem.title,
+              repo: repo.fullName,
+            });
+            items.push({
+              ...baseItem,
+              status: "failed",
+              reason: res.error || `HTTP ${res.status}`,
+            });
+            if (
+              res.status === 401 ||
+              res.status === 403 ||
+              res.status === 429 ||
+              consecutiveFailures >= 2
+            ) {
+              break;
+            }
+          }
+
+          if (applied < slotsAvailable && delayMs > 0) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+        }
+      }
+    } else {
+      const issueByNumber = issueLookup;
+      for (const num of numbers) {
+        if (authStopped) {
+          failed++;
+          items.push({
+            issueNumber: num,
+            status: "failed",
+            reason: "Stopped due to authorization error.",
+          });
+          continue;
+        }
+
+        const issue = issueByNumber.get(num) || null;
+
+        if (!issue) {
+          skipped++;
+          items.push({
+            issueNumber: num,
+            status: "not_found",
+            reason: "Not found in this Wave for this repo.",
+          });
+          continue;
+        }
+
+        const baseItem = {
+          issueNumber: num,
+          issueId: issue.id,
+          title: issue.title || `Issue #${num}`,
+          points: S.getIssuePoints(issue),
+          complexity: issue.complexity || null,
+          pendingApplicationsCount: Number(issue.pendingApplicationsCount || 0),
+        };
+
+        if (appliedIssueIds.has(issue.id)) {
+          skipped++;
+          items.push({
+            ...baseItem,
+            status: "already_applied",
+            reason: "Already in your active applications.",
+          });
+          continue;
+        }
+
+        if (issue.state !== "open") {
+          skipped++;
+          items.push({
+            ...baseItem,
+            status: "closed",
+            reason: `Issue is ${issue.state}.`,
+          });
+          continue;
+        }
+
+        if (issue.assignedApplicant) {
+          skipped++;
+          const assignee =
+            issue.assignedApplicant.gitHubUsername || "another contributor";
+          items.push({
+            ...baseItem,
+            status: "already_assigned",
+            reason: `Already assigned to @${assignee}.`,
+          });
+          continue;
+        }
+
+        if (issue.prLink || issue.hasPr) {
+          skipped++;
+          items.push({
+            ...baseItem,
+            status: "has_pr",
+            reason: "Already has a linked PR.",
+          });
+          continue;
+        }
+
+        if (repoUsed >= effectiveMaxPerRepo) {
+          skipped++;
+          items.push({
+            ...baseItem,
+            status: "repo_cap_reached",
+            reason: `Per-repo limit reached (${repoUsed}/${effectiveMaxPerRepo}).`,
+          });
+          continue;
+        }
+
+        if (orgRemaining !== null && orgRemaining <= 0) {
+          skipped++;
+          items.push({
+            ...baseItem,
+            status: "repo_cap_reached",
+            reason: "Per-org application limit reached for this repo's org.",
+          });
+          continue;
+        }
+
+        if (globalRemaining !== null && globalRemaining <= 0) {
+          skipped++;
+          items.push({
+            ...baseItem,
+            status: "quota_full",
+            reason: `Global application limit reached (${globalLimit}/${globalLimit}).`,
+          });
+          continue;
+        }
+
+        if (dryRun) {
+          ready++;
+          repoUsed++;
+          if (orgRemaining !== null) orgRemaining--;
+          if (globalRemaining !== null) globalRemaining--;
+          items.push({
+            ...baseItem,
+            status: "ready",
+            reason:
+              baseItem.pendingApplicationsCount > 0
+                ? `${baseItem.pendingApplicationsCount} existing applicant(s)`
+                : "Open · 0 applicants",
+          });
+          continue;
+        }
+
+        const res = await applyToIssue(issue.id, message, pid);
+        if (res.ok) {
+          applied++;
+          repoUsed++;
+          appliedIssueIds.add(issue.id);
+          if (orgRemaining !== null) orgRemaining--;
+          if (globalRemaining !== null) globalRemaining--;
+          await S.markAutoApplied(issue.id);
+          await S.pushHistory({
+            issueId: issue.id,
+            issueNumber: num,
+            programId: pid,
+            message,
+            source: "targeted",
+            ok: true,
+            status: res.status,
+            title: baseItem.title,
+            repo: repo.fullName,
+            points: baseItem.points,
+          });
+          await S.pushAutoLog({
+            kind: "applied",
+            issueId: issue.id,
+            title: `#${num} ${baseItem.title}`,
+            repo: repo.fullName,
+            status: res.status,
+            manual: true,
+          });
+          items.push({
+            ...baseItem,
+            status: "applied",
+            reason: "",
+          });
+        } else if (res.status === 409) {
+          skipped++;
+          appliedIssueIds.add(issue.id);
+          items.push({
+            ...baseItem,
+            status: "already_applied",
+            reason: "You already applied to this issue.",
+          });
+        } else {
+          failed++;
+          if (res.status === 401 || res.status === 403) authStopped = true;
+          await S.pushHistory({
+            issueId: issue.id,
+            issueNumber: num,
+            programId: pid,
+            message,
+            source: "targeted",
+            ok: false,
+            status: res.status,
+            error: res.error,
+            title: baseItem.title,
+            repo: repo.fullName,
+          });
+          items.push({
+            ...baseItem,
+            status: "failed",
+            reason: res.error || `HTTP ${res.status}`,
+          });
+        }
+
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+      }
+    }
+
+    let quotaAfter = quotaBefore.ok
       ? {
           used: quotaBefore.used,
           limit: quotaBefore.limit,
           remaining: quotaBefore.remaining,
         }
-      : null,
-    quotaAfter,
-    items,
-    completedAt: Date.now(),
-  };
+      : null;
+
+    if (!dryRun && applied > 0) {
+      const refreshed = await getQuotaDetails(pid);
+      if (refreshed.ok) {
+        await saveQuotaSnapshot(refreshed);
+        quotaAfter = {
+          used: refreshed.used,
+          limit: refreshed.limit,
+          remaining: refreshed.remaining,
+        };
+      }
+    }
+
+    const report = {
+      ok: true,
+      dryRun,
+      autoPick,
+      autoPickNote,
+      poolStats,
+      programId: pid,
+      repoInput: String(repoInput || ""),
+      repo,
+      maxPerRepo: effectiveMaxPerRepo,
+      repoPendingAfter: repoUsed,
+      summary: {
+        total: autoPick ? items.length : numbers.length,
+        applied,
+        ready,
+        skipped,
+        failed,
+      },
+      quotaBefore: quotaBefore.ok
+        ? {
+            used: quotaBefore.used,
+            limit: quotaBefore.limit,
+            remaining: quotaBefore.remaining,
+          }
+        : null,
+      quotaAfter,
+      items,
+      completedAt: Date.now(),
+    };
 
     if (!dryRun) {
       await S.setLastTargetedReport(report);
