@@ -882,6 +882,114 @@ test("pass-2 vetting: server org cap, top-level org mapping, failed-history retr
   assert.equal(scanRes.applied, 1, "Expected transient failed issue to be retried in SCAN_NOW");
 });
 
+test("council fixes: replyAsync rejection safety, repo approval check, narrowed sender gate, serialized storage, Turnstile/403 messages, and Bulk/UI guards", async () => {
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+
+  // Static checks for Bulk.mount idempotency, Unset complexity option, and adaptive polling
+  const contentJs = fs.readFileSync(path.join(ROOT, "src/content.js"), "utf8");
+  assert.ok(contentJs.includes("if (bar && bar.isConnected)"), "Expected idempotent guard in Bulk.mount()");
+  const uiJs = fs.readFileSync(path.join(ROOT, "src/ui.js"), "utf8");
+  assert.ok(uiJs.includes('unsetOpt.textContent = "Unset"'), "Expected explicit Unset option for null complexity");
+  const optJs = fs.readFileSync(path.join(ROOT, "src/options.js"), "utf8");
+  assert.ok(optJs.includes("isRunning ? 4000 : 30000"), "Expected adaptive polling in options.js");
+
+  // 1. Concurrent pushHistory calls must NOT lose entries
+  const mockLocal = { history: [] };
+  globalThis.chrome = {
+    storage: {
+      local: {
+        get: (defaults, cb) =>
+          setTimeout(() => cb({ history: [...mockLocal.history] }), 2),
+        set: (partial, cb) =>
+          setTimeout(() => {
+            if (partial.history) mockLocal.history = [...partial.history];
+            cb && cb();
+          }, 2),
+      },
+    },
+  };
+  await Promise.all([
+    S.pushHistory({ issueId: "id-1", ok: true }),
+    S.pushHistory({ issueId: "id-2", ok: true }),
+    S.pushHistory({ issueId: "id-3", ok: true }),
+  ]);
+  delete globalThis.chrome;
+  assert.equal(mockLocal.history.length, 3, "Serialized storage queue must preserve all concurrent writes");
+
+  // 2. Worker behavioral checks: replyAsync catch, non-approved repo rejection, narrowed content-script gate, Turnstile/restricted errors
+  const { send, syncStore } = bootMockWorker(async (url, opts = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/api/wave-programs/stellar") {
+      return jsonResponse({ error: "API offline" }, 503);
+    }
+    if (u.pathname === `/api/wave-programs/${pid}/repos/applications`) {
+      return jsonResponse({
+        data: [
+          {
+            id: "wpr-rej",
+            waveProgramId: pid,
+            status: "rejected",
+            repo: {
+              id: "repo-rej-1",
+              gitHubRepoName: "nope",
+              gitHubRepoFullName: "acme/nope",
+            },
+          },
+        ],
+      });
+    }
+    if (u.pathname.endsWith("/applications") && opts.method === "POST") {
+      if (u.pathname.includes("11111111-1111-1111-1111-111111111111")) {
+        return jsonResponse({ error: "Turnstile verification failed" }, 403);
+      }
+      return jsonResponse({ error: "Account restricted" }, 403);
+    }
+    return jsonResponse({}, 404);
+  });
+
+  // Content script blocked on newly-restricted QUOTA_DETAILS & SEARCH_REPOS
+  const contentSender = {
+    id: "ext-test-id",
+    url: "https://www.drips.network/wave/stellar/issues",
+  };
+  const blockedQuota = await send({ type: "QUOTA_DETAILS", programId: pid }, contentSender);
+  assert.equal(blockedQuota.ok, false);
+  assert.equal(blockedQuota.status, 403);
+  const blockedSearch = await send({ type: "SEARCH_REPOS", programId: pid, query: "a" }, contentSender);
+  assert.equal(blockedSearch.ok, false);
+  assert.equal(blockedSearch.status, 403);
+
+  // Rejected repo must NOT resolve as approved
+  const rejRepo = await send({ type: "RESOLVE_REPO", programId: pid, repoInput: "acme/nope" });
+  assert.equal(rejRepo.ok, false);
+  assert.ok(rejRepo.error.includes("rejected"), "Expected explicit rejected repo message");
+
+  // Turnstile & restricted 403 error specificity
+  const turnstileRes = await send({
+    type: "APPLY",
+    programId: pid,
+    issueId: "11111111-1111-1111-1111-111111111111",
+    message: "Hello maintainer, I would like to work on this.",
+  });
+  assert.equal(turnstileRes.ok, false);
+  assert.ok(turnstileRes.error.includes("Turnstile"));
+
+  const restrictedRes = await send({
+    type: "APPLY",
+    programId: pid,
+    issueId: "22222222-2222-2222-2222-222222222222",
+    message: "Hello maintainer, I would like to work on this.",
+  });
+  assert.equal(restrictedRes.ok, false);
+  assert.ok(restrictedRes.error.includes("restricted"));
+
+  // Unhandled ensureProgramId() failure must resolve cleanly via replyAsync instead of hanging
+  syncStore.autoApply.programId = null;
+  const offlineRes = await send({ type: "QUOTA_DETAILS" });
+  assert.equal(offlineRes.ok, false);
+  assert.ok(offlineRes.error.includes("Wave program"), "Expected clean error reply on thrown ensureProgramId");
+});
+
 console.log("Running Drips Wave Apply test suite...\n");
 for (const { name, fn } of queue) {
   await fn();

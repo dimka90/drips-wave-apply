@@ -1094,6 +1094,14 @@
         const cplxSel = document.createElement("select");
         cplxSel.className = "cplx-select";
         cplxSel.title = "Change issue complexity / points";
+        if (!issue.complexity) {
+          const unsetOpt = document.createElement("option");
+          unsetOpt.value = "";
+          unsetOpt.textContent = "Unset";
+          unsetOpt.disabled = true;
+          unsetOpt.selected = true;
+          cplxSel.appendChild(unsetOpt);
+        }
         [
           ["small", "Trivial (100)"],
           ["medium", "Medium (150)"],
@@ -1107,6 +1115,7 @@
         });
         cplxSel.addEventListener("change", async () => {
           const nextCplx = cplxSel.value;
+          if (!nextCplx) return;
           cplxSel.disabled = true;
           const r = await S.updateIssueComplexity(programId, issue.id, nextCplx);
           cplxSel.disabled = false;
@@ -1632,7 +1641,7 @@
       if (document.hidden) return;
       renderAuto();
       if (quota && activeRole === "contributor") renderQuota();
-    }, 20000);
+    }, 60000);
 
     initPage();
   }

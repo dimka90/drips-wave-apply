@@ -203,6 +203,11 @@
     let scanning = false;
 
     function mount(programSlug) {
+      if (bar && bar.isConnected) {
+        refresh();
+        return;
+      }
+      if (bar) teardown();
       scanRows();
       observeRows();
 

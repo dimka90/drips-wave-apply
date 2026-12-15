@@ -310,9 +310,21 @@
     });
   }
 
+  let pollTimer = null;
+  function schedulePoll(isRunning) {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(async () => {
+      if (!document.hidden) await refresh();
+      else schedulePoll(false);
+    }, isRunning ? 4000 : 30000);
+  }
+
   async function refresh() {
     const st = await S.getAutoStatus();
-    if (!st.ok) return;
+    if (!st.ok) {
+      schedulePoll(false);
+      return;
+    }
     auto = { ...auto, ...st };
     updateBadge(st);
     $("lastScan").textContent = fmtTime(st.lastScanAt);
@@ -320,13 +332,23 @@
     $("errWrap").hidden = !st.lastError;
     $("lastError").textContent = st.lastError || "";
     await renderLog();
+    schedulePoll(Boolean(st.running));
+  }
+
+  if (chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (document.hidden) return;
+      if (
+        (area === "local" && changes.autoLog) ||
+        (area === "sync" && changes.autoApply)
+      ) {
+        refresh();
+      }
+    });
   }
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) refresh();
   });
-  setInterval(() => {
-    if (!document.hidden) refresh();
-  }, 4000);
   load();
 })();

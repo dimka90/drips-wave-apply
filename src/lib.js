@@ -280,9 +280,24 @@
     });
   }
 
-  async function saveAutoSettings(partial) {
-    const current = await getAutoSettings();
-    await saveSettings({ autoApply: { ...current, ...partial } });
+  // Per-key in-process write serializer prevents read-modify-write races
+  // when concurrent actions append to history, autoLog, autoApplied, or autoApply.
+  const storageQueues = new Map();
+  function enqueueStorageWrite(key, fn) {
+    const prev = storageQueues.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    storageQueues.set(key, next);
+    next.finally(() => {
+      if (storageQueues.get(key) === next) storageQueues.delete(key);
+    });
+    return next;
+  }
+
+  function saveAutoSettings(partial) {
+    return enqueueStorageWrite("autoApply", async () => {
+      const current = await getAutoSettings();
+      await saveSettings({ autoApply: { ...current, ...partial } });
+    });
   }
 
   function getHistory() {
@@ -293,12 +308,14 @@
     });
   }
 
-  async function pushHistory(entry) {
-    const history = await getHistory();
-    history.unshift({ ...entry, at: Date.now() });
-    await new Promise((resolve) =>
-      chrome.storage.local.set({ history: history.slice(0, 500) }, resolve),
-    );
+  function pushHistory(entry) {
+    return enqueueStorageWrite("history", async () => {
+      const history = await getHistory();
+      history.unshift({ ...entry, at: Date.now() });
+      await new Promise((resolve) =>
+        chrome.storage.local.set({ history: history.slice(0, 500) }, resolve),
+      );
+    });
   }
 
   function getLocal(key, fallback) {
@@ -320,14 +337,16 @@
     return Array.isArray(log) ? log : [];
   }
 
-  async function pushAutoLog(entry) {
-    const log = await getAutoLog();
-    log.unshift({ ...entry, at: Date.now() });
-    await setLocal({ autoLog: log.slice(0, 300) });
+  function pushAutoLog(entry) {
+    return enqueueStorageWrite("autoLog", async () => {
+      const log = await getAutoLog();
+      log.unshift({ ...entry, at: Date.now() });
+      await setLocal({ autoLog: log.slice(0, 300) });
+    });
   }
 
-  async function clearAutoLog() {
-    await setLocal({ autoLog: [] });
+  function clearAutoLog() {
+    return enqueueStorageWrite("autoLog", () => setLocal({ autoLog: [] }));
   }
 
   async function getAutoQuota() {
@@ -358,11 +377,13 @@
     return ids.includes(issueId);
   }
 
-  async function markAutoApplied(issueId) {
-    const ids = await getAutoApplied();
-    if (ids.includes(issueId)) return;
-    ids.unshift(issueId);
-    await setLocal({ autoApplied: ids.slice(0, 5000) });
+  function markAutoApplied(issueId) {
+    return enqueueStorageWrite("autoApplied", async () => {
+      const ids = await getAutoApplied();
+      if (ids.includes(issueId)) return;
+      ids.unshift(issueId);
+      await setLocal({ autoApplied: ids.slice(0, 5000) });
+    });
   }
 
   function callWorker(type, payload = {}) {

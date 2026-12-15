@@ -14,18 +14,20 @@ const metricsCache = new Map(); // userId -> { at, metrics }
 const METRICS_TTL_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 20000;
 let scanning = false;
+let pendingRescan = false;
 let targetedRunning = false;
 let bulkAddRunning = false;
 let refreshInFlight = null;
 
 function isExtensionSender(sender) {
-  if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+  if (!sender) return false;
+  if (chrome.runtime?.id && sender.id !== chrome.runtime.id) {
     return false;
   }
   const extOrigin =
     typeof chrome.runtime?.getURL === "function" ? chrome.runtime.getURL("") : "";
-  if (!extOrigin) return true;
-  return Boolean(sender?.url && sender.url.startsWith(extOrigin));
+  if (!extOrigin) return false;
+  return Boolean(sender.url && sender.url.startsWith(extOrigin));
 }
 
 function isSafeHttpsUrl(raw) {
@@ -39,13 +41,32 @@ function isSafeHttpsUrl(raw) {
 
 // ---- network helpers -------------------------------------------------------
 function extractError(data, status) {
+  const rawStr =
+    typeof data === "string"
+      ? data
+      : data && typeof data === "object"
+        ? JSON.stringify(data)
+        : "";
+  const lower = rawStr.toLowerCase();
+
   if (data && typeof data === "object") {
-    if (data.code === "liveness_checkpoint_required") {
+    if (data.code === "liveness_checkpoint_required" || lower.includes("liveness_checkpoint_required")) {
       return "Drips requires a quick identity check — open drips.network/wave/checkpoint.";
     }
-    if (data.code === "unverified_email") {
+    if (data.code === "unverified_email" || lower.includes("unverified_email")) {
       return "Verify your GitHub primary email address before applying.";
     }
+  }
+  if (lower.includes("turnstile") || lower.includes("captcha")) {
+    return "Drips requires a human verification (Turnstile) check — apply directly on the Drips page.";
+  }
+  if (status === 403 && lower.includes("suspended")) {
+    return "Your Drips account is currently suspended (403).";
+  }
+  if (status === 403 && lower.includes("restricted")) {
+    return "Your Drips account is currently restricted from this action (403).";
+  }
+  if (data && typeof data === "object") {
     return data.error || data.message || `HTTP ${status}`;
   }
   if (typeof data === "string" && data.trim()) {
@@ -248,6 +269,12 @@ async function resolveRepo(programId, rawInput) {
           (r.repo?.gitHubRepoFullName || "").toLowerCase() === parsed.fullName,
       );
       if (hit) {
+        if (hit.status && hit.status !== "approved") {
+          return {
+            ok: false,
+            error: `${parsed.displayFullName} is currently "${hit.status}" (not approved for this Wave).`,
+          };
+        }
         return { ok: true, repo: mapRepoRecord(hit) };
       }
     }
@@ -1073,7 +1100,21 @@ async function runScan(manual = false) {
     return { ok: false, error, applied, failed, skipped };
   } finally {
     scanning = false;
+    if (pendingRescan) {
+      pendingRescan = false;
+      setTimeout(() => {
+        runScan(false);
+      }, 250);
+    }
   }
+}
+
+function triggerRescanOrQueue() {
+  if (scanning) {
+    pendingRescan = true;
+    return Promise.resolve({ ok: true, queued: true });
+  }
+  return runScan(false);
 }
 
 // ---- maintainer APIs (Overview, Applicant Triage, Bulk Add to Wave) --------
@@ -1477,7 +1518,7 @@ async function refreshQuotaWatch() {
         text: `Slot freed (${details.used}/${details.limit}). Resuming auto-apply.`,
       });
       await S.saveAutoSettings({ lastError: null });
-      await runScan(false);
+      await triggerRescanOrQueue();
     } else if (remainingNow > 0 && wasAtLimit) {
       await S.saveAutoSettings({ lastError: null });
     } else if (remainingNow <= 0 && !wasAtLimit) {
@@ -1527,7 +1568,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 // ---- message API -----------------------------------------------------------
+// Only APPLY, PROGRAM_ID, and APPLICANT_COUNT are callable from content.js.
+// All other actions are restricted strictly to extension pages (Side Panel, Popup, Options).
 const EXTENSION_ONLY_ACTIONS = new Set([
+  "SEARCH_REPOS",
+  "RESOLVE_REPO",
+  "AUTO_STATUS",
+  "QUOTA",
+  "QUOTA_DETAILS",
   "TARGETED_APPLY",
   "SCAN_NOW",
   "WITHDRAW",
@@ -1544,6 +1592,19 @@ const EXTENSION_ONLY_ACTIONS = new Set([
   "OPEN_TAB",
 ]);
 
+function replyAsync(promise, sendResponse) {
+  Promise.resolve(promise)
+    .then((res) => sendResponse(res))
+    .catch((err) =>
+      sendResponse({
+        ok: false,
+        status: 0,
+        error: err?.message || String(err || "Unexpected background error"),
+      }),
+    );
+  return true;
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
     return false;
@@ -1556,97 +1617,86 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   switch (msg.type) {
     case "APPLY":
-      applyToIssue(msg.issueId, msg.message, msg.programId).then(sendResponse);
-      return true;
+      return replyAsync(applyToIssue(msg.issueId, msg.message, msg.programId), sendResponse);
     case "PROGRAM_ID":
-      resolveProgramId(msg.slug).then(sendResponse);
-      return true;
+      return replyAsync(resolveProgramId(msg.slug), sendResponse);
     case "APPLICANT_COUNT":
-      applicantCount(msg.programId, msg.issueId).then(sendResponse);
-      return true;
+      return replyAsync(applicantCount(msg.programId, msg.issueId), sendResponse);
     case "SEARCH_REPOS":
-      searchRepos(msg.programId, msg.query).then(sendResponse);
-      return true;
+      return replyAsync(searchRepos(msg.programId, msg.query), sendResponse);
     case "RESOLVE_REPO":
-      resolveRepo(msg.programId, msg.repoInput).then(sendResponse);
-      return true;
+      return replyAsync(resolveRepo(msg.programId, msg.repoInput), sendResponse);
     case "TARGETED_APPLY":
-      applyTargetedIssues(msg).then(sendResponse);
-      return true;
+      return replyAsync(applyTargetedIssues(msg), sendResponse);
     case "SCAN_NOW":
-      runScan(true).then(sendResponse);
-      return true;
+      return replyAsync(runScan(true), sendResponse);
     case "AUTO_STATUS":
-      S.getAutoSettings().then((auto) =>
-        sendResponse({ ok: true, ...auto, running: scanning }),
+      return replyAsync(
+        S.getAutoSettings().then((auto) => ({ ok: true, ...auto, running: scanning })),
+        sendResponse,
       );
-      return true;
     case "QUOTA":
-      getQuota(msg.programId).then(sendResponse);
-      return true;
+      return replyAsync(getQuota(msg.programId), sendResponse);
     case "QUOTA_DETAILS":
-      getQuotaDetails(msg.programId).then(sendResponse);
-      return true;
+      return replyAsync(getQuotaDetails(msg.programId), sendResponse);
     case "WITHDRAW":
-      withdrawApplication(msg.programId, msg.issueId, msg.applicationId).then(
-        async (r) => {
-          if (r.ok) {
-            const auto = await S.getAutoSettings();
-            if (auto.enabled) await runScan(false);
-          }
-          sendResponse(r);
-        },
+      return replyAsync(
+        withdrawApplication(msg.programId, msg.issueId, msg.applicationId).then(
+          async (r) => {
+            if (r.ok) {
+              const auto = await S.getAutoSettings();
+              if (auto.enabled) await triggerRescanOrQueue();
+            }
+            return r;
+          },
+        ),
+        sendResponse,
       );
-      return true;
     case "MAINTAINER_REPOS":
-      getMaintainerRepos(msg.programId).then(sendResponse);
-      return true;
+      return replyAsync(getMaintainerRepos(msg.programId), sendResponse);
     case "MAINTAINER_ISSUES":
-      getMaintainerRepoIssues(msg.programId, msg.repoId, msg.mode).then(
+      return replyAsync(
+        getMaintainerRepoIssues(msg.programId, msg.repoId, msg.mode),
         sendResponse,
       );
-      return true;
     case "ISSUE_APPLICANTS":
-      getIssueApplicants(msg.programId, msg.issueId).then(sendResponse);
-      return true;
+      return replyAsync(getIssueApplicants(msg.programId, msg.issueId), sendResponse);
     case "ACCEPT_APPLICATION":
-      acceptApplication(msg.programId, msg.issueId, msg.applicationId).then(
+      return replyAsync(
+        acceptApplication(msg.programId, msg.issueId, msg.applicationId),
         sendResponse,
       );
-      return true;
     case "REJECT_APPLICATION":
-      rejectApplication(msg.programId, msg.issueId, msg.applicationId).then(
+      return replyAsync(
+        rejectApplication(msg.programId, msg.issueId, msg.applicationId),
         sendResponse,
       );
-      return true;
     case "UNASSIGN_APPLICATION":
-      unassignApplication(msg.programId, msg.issueId, msg.applicationId).then(
+      return replyAsync(
+        unassignApplication(msg.programId, msg.issueId, msg.applicationId),
         sendResponse,
       );
-      return true;
     case "ADD_ISSUES_TO_WAVE":
-      addIssuesToWave(msg).then(sendResponse);
-      return true;
+      return replyAsync(addIssuesToWave(msg), sendResponse);
     case "UPDATE_COMPLEXITY":
-      updateIssueComplexity(msg.programId, msg.issueId, msg.complexity).then(
+      return replyAsync(
+        updateIssueComplexity(msg.programId, msg.issueId, msg.complexity),
         sendResponse,
       );
-      return true;
     case "REMOVE_ISSUE_FROM_WAVE":
-      removeIssueFromWave(msg.programId, msg.issueId).then(sendResponse);
-      return true;
+      return replyAsync(
+        removeIssueFromWave(msg.programId, msg.issueId),
+        sendResponse,
+      );
     case "OPEN_SIDEBAR":
       if (chrome.sidePanel && chrome.sidePanel.open) {
-        chrome.sidePanel
-          .open({ windowId: msg.windowId })
-          .then(() => sendResponse({ ok: true }))
-          .catch((err) =>
-            sendResponse({ ok: false, error: err?.message || String(err) }),
-          );
-      } else {
-        sendResponse({ ok: false, error: "Side panel is unavailable" });
+        return replyAsync(
+          chrome.sidePanel.open({ windowId: msg.windowId }).then(() => ({ ok: true })),
+          sendResponse,
+        );
       }
-      return true;
+      sendResponse({ ok: false, error: "Side panel is unavailable" });
+      return false;
     case "OPEN_TAB":
       if (isSafeHttpsUrl(msg.url)) {
         chrome.tabs.create({ url: msg.url });
