@@ -312,6 +312,11 @@
     await renderLog();
   }
 
-  setInterval(refresh, 4000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refresh();
+  });
+  setInterval(() => {
+    if (!document.hidden) refresh();
+  }, 4000);
   load();
 })();

@@ -20,6 +20,10 @@ test("manifest.json is valid MV3 and all referenced files exist", () => {
   );
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.version, "2.0.0");
+  assert.ok(
+    !manifest.permissions.includes("scripting"),
+    "Unused scripting permission should be removed for least-privilege security",
+  );
   assert.ok(fs.existsSync(path.join(ROOT, manifest.background.service_worker)));
   assert.ok(fs.existsSync(path.join(ROOT, manifest.side_panel.default_path)));
   assert.ok(fs.existsSync(path.join(ROOT, manifest.action.default_popup)));
@@ -117,13 +121,20 @@ test("complexity helpers and formatApplyReportText produce crisp copyable report
   });
   assert.ok(txt.includes("Invoice-Liquidity-Network/ILN-Smart-Contract"));
   assert.ok(txt.includes("[APPLIED] #200 — Add fixture [200 pts]"));
-  assert.ok(txt.includes("https://www.drips.network/wave/contributors/issues/11111111-1111-1111-1111-111111111111"));
+  assert.ok(txt.includes("https://www.drips.network/wave/stellar/issues/11111111-1111-1111-1111-111111111111"));
   assert.ok(txt.includes("[ASSIGNED] #300 — Old issue (Already assigned to @alice.)"));
+  assert.equal(
+    S.buildIssueUrl("11111111-1111-1111-1111-111111111111", "maintainers"),
+    "https://www.drips.network/wave/maintainers/issues/11111111-1111-1111-1111-111111111111",
+  );
 });
 
-test("ui.js avoids unsafe innerHTML sinks and wires Contributor + Maintainer views", () => {
+test("ui.js avoids unsafe innerHTML sinks and blocking window.confirm dialogs", () => {
   const uiJs = fs.readFileSync(path.join(ROOT, "src/ui.js"), "utf8");
   assert.ok(!uiJs.includes(".innerHTML"), "Expected zero innerHTML usage in src/ui.js for XSS safety");
+  assert.ok(!uiJs.includes("window.confirm("), "Expected non-blocking inline confirm instead of window.confirm in Side Panel");
+  assert.ok(uiJs.includes("wireInlineConfirm"), "Expected inline 2-click confirm helper");
+  assert.ok(uiJs.includes("chrome.tabs.onActivated"), "Expected live tab sync in Side Panel");
   const spHtml = fs.readFileSync(path.join(ROOT, "src/sidepanel.html"), "utf8");
   assert.ok(spHtml.includes('id="tabContributor"') && spHtml.includes('id="tabMaintainer"'));
   assert.ok(spHtml.includes('id="targetRepo"') && spHtml.includes('id="targetIssues"'));
@@ -150,9 +161,11 @@ function bootMockWorker(fetchHandler) {
   const localStore = { history: [], autoLog: [], autoApplied: [] };
   let messageListener = null;
 
+  const openedTabs = [];
   const chromeMock = {
     runtime: {
       id: "ext-test-id",
+      getURL: (p = "") => `chrome-extension://ext-test-id/${p}`,
       onInstalled: { addListener: () => {} },
       onStartup: { addListener: () => {} },
       onMessage: {
@@ -160,6 +173,9 @@ function bootMockWorker(fetchHandler) {
           messageListener = fn;
         },
       },
+    },
+    tabs: {
+      create: (opts) => openedTabs.push(opts),
     },
     alarms: {
       clear: async () => true,
@@ -196,6 +212,7 @@ function bootMockWorker(fetchHandler) {
 
   const ctx = vm.createContext({
     chrome: chromeMock,
+    AbortController,
     URL,
     URLSearchParams,
     Date,
@@ -226,12 +243,16 @@ function bootMockWorker(fetchHandler) {
   vm.runInContext(libSrc, ctx);
   vm.runInContext(bgSrc, ctx);
 
-  function send(msg) {
+  function send(msg, customSender = null) {
+    const sender = customSender || {
+      id: "ext-test-id",
+      url: "chrome-extension://ext-test-id/src/sidepanel.html",
+    };
     return new Promise((resolve) => {
-      messageListener(msg, { id: "ext-test-id" }, resolve);
+      messageListener(msg, sender, resolve);
     });
   }
-  return { send, syncStore, localStore };
+  return { send, syncStore, localStore, openedTabs };
 }
 
 function jsonResponse(body, status = 200) {
@@ -652,6 +673,118 @@ test("background Maintainer APIs cover repos/budget, applicant metrics, assign/r
   assert.equal(addRes.summary.skipped, 1);
   assert.equal(waveAdds.length, 2);
   assert.equal(waveAdds[0].complexity, "large");
+});
+
+test("vetting hardening: sender isolation, https-only OPEN_TAB, backlog mine=true params, max-2000 check, and shared fallback paging", async () => {
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+  const repoId = "repo-own-2";
+  const seenIssueUrls = [];
+  let pageFallbackCalls = 0;
+
+  const { send, openedTabs } = bootMockWorker(async (url) => {
+    const u = new URL(url);
+    if (u.pathname === `/api/wave-programs/${pid}/repos/applications`) {
+      return jsonResponse({
+        data: [
+          {
+            id: "wpr-2",
+            waveProgramId: pid,
+            status: "approved",
+            repo: {
+              id: repoId,
+              gitHubRepoName: "demo",
+              gitHubRepoFullName: "dimka90/demo",
+            },
+          },
+        ],
+      });
+    }
+    if (u.pathname.endsWith("/quotas/applications/details")) {
+      return jsonResponse({ used: 0, limit: 15, remaining: 15, applications: [] });
+    }
+    if (u.pathname === "/api/issues") {
+      seenIssueUrls.push(u.search);
+      // Simulate search returning empty so shared page fallback kicks in ONCE for multiple missing numbers
+      if (!u.searchParams.get("search")) {
+        pageFallbackCalls++;
+        return jsonResponse({
+          data: [
+            { id: "eeeeeeee-eeee-eeee-eeee-eeeeeeee0501", gitHubIssueNumber: 501, title: "Issue 501", state: "open", points: 100 },
+            { id: "eeeeeeee-eeee-eeee-eeee-eeeeeeee0502", gitHubIssueNumber: 502, title: "Issue 502", state: "open", points: 150 },
+          ],
+          pagination: { hasNextPage: false },
+        });
+      }
+      return jsonResponse({ data: [], pagination: { hasNextPage: false } });
+    }
+    return jsonResponse({}, 404);
+  });
+
+  // 1. Content script sender must be rejected on privileged maintainer & tab actions
+  const contentSender = {
+    id: "ext-test-id",
+    url: "https://www.drips.network/wave/contributors/issues",
+  };
+  const blockedAccept = await send(
+    { type: "ACCEPT_APPLICATION", programId: pid, issueId: "i1", applicationId: "a1" },
+    contentSender,
+  );
+  assert.equal(blockedAccept.ok, false);
+  assert.equal(blockedAccept.status, 403);
+
+  const blockedTab = await send(
+    { type: "OPEN_TAB", url: "https://www.drips.network/wave" },
+    contentSender,
+  );
+  assert.equal(blockedTab.ok, false);
+  assert.equal(blockedTab.status, 403);
+
+  // 2. OPEN_TAB blocks javascript: and http:, allows https:
+  const badUrl = await send({ type: "OPEN_TAB", url: "javascript:alert(1)" });
+  assert.equal(badUrl.ok, false);
+  const badProto = await send({ type: "OPEN_TAB", url: "http://example.com" });
+  assert.equal(badProto.ok, false);
+  const goodUrl = await send({ type: "OPEN_TAB", url: "https://www.drips.network/wave" });
+  assert.equal(goodUrl.ok, true);
+  assert.equal(openedTabs.length, 1);
+
+  // 3. Over-2000-char application message rejected cleanly before network POST
+  const tooLong = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "dimka90/demo",
+    issueNumbers: [501],
+    message: "x".repeat(2005),
+    programId: pid,
+    dryRun: false,
+  });
+  assert.equal(tooLong.ok, false);
+  assert.ok(tooLong.error.includes("2,000"));
+
+  // 4. Shared fallback page scan runs ONCE (not 3*4 = 12 times!) for [501, 502, 503]
+  const preview = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "dimka90/demo",
+    issueNumbers: [501, 502, 503],
+    programId: pid,
+    dryRun: true,
+  });
+  assert.equal(preview.ok, true);
+  assert.equal(preview.summary.ready, 2);
+  assert.equal(preview.summary.skipped, 1);
+  assert.equal(pageFallbackCalls, 1, "Expected 1 shared page fallback call for entire batch");
+
+  // 5. Maintainer backlog query includes mine=true and eligibleForWaveProgram=true
+  seenIssueUrls.length = 0;
+  await send({ type: "MAINTAINER_ISSUES", programId: pid, repoId, mode: "backlog" });
+  assert.ok(
+    seenIssueUrls.some(
+      (q) =>
+        q.includes("mine=true") &&
+        q.includes("eligibleForWaveProgram=true") &&
+        q.includes("isInWaveProgram=false"),
+    ),
+    "Expected mine=true&eligibleForWaveProgram=true&isInWaveProgram=false on backlog query",
+  );
 });
 
 console.log("Running Drips Wave Apply test suite...\n");

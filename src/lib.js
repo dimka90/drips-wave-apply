@@ -56,9 +56,15 @@
     }
   }
 
-  function buildIssueUrl(issueId, role = "contributors") {
-    const seg = role === "maintainers" ? "maintainers" : "contributors";
-    return `https://www.drips.network/wave/${seg}/issues/${issueId}`;
+  function buildIssueUrl(issueId, role = "contributors", programSlug = "stellar") {
+    if (role === "maintainers") {
+      return `https://www.drips.network/wave/maintainers/issues/${issueId}`;
+    }
+    const slug =
+      programSlug && !ROLE_SEGMENTS.has(String(programSlug).toLowerCase())
+        ? encodeURIComponent(programSlug)
+        : "stellar";
+    return `https://www.drips.network/wave/${slug}/issues/${issueId}`;
   }
 
   function isUuid(value) {

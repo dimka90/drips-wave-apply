@@ -12,8 +12,30 @@ const UUID_RE = S.UUID_RE;
 const programIdCache = new Map();
 const metricsCache = new Map(); // userId -> { at, metrics }
 const METRICS_TTL_MS = 5 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 20000;
 let scanning = false;
+let targetedRunning = false;
+let bulkAddRunning = false;
 let refreshInFlight = null;
+
+function isExtensionSender(sender) {
+  if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+    return false;
+  }
+  const extOrigin =
+    typeof chrome.runtime?.getURL === "function" ? chrome.runtime.getURL("") : "";
+  if (!extOrigin) return true;
+  return Boolean(sender?.url && sender.url.startsWith(extOrigin));
+}
+
+function isSafeHttpsUrl(raw) {
+  try {
+    const u = new URL(String(raw || ""));
+    return u.protocol === "https:";
+  } catch (_) {
+    return false;
+  }
+}
 
 // ---- network helpers -------------------------------------------------------
 function extractError(data, status) {
@@ -61,20 +83,30 @@ async function apiRequest(path, options = {}, allowRefresh = true) {
   }
 
   let res;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+    : null;
   try {
     res = await fetch(`${API_BASE}${path}`, {
       credentials: "include",
       ...options,
       headers,
+      ...(controller ? { signal: controller.signal } : {}),
     });
   } catch (err) {
+    if (timer) clearTimeout(timer);
+    const isAbort = err?.name === "AbortError";
     return {
       ok: false,
       status: 0,
       data: null,
-      error: err?.message || "Network request failed",
+      error: isAbort
+        ? "Request timed out — Drips API did not respond in time."
+        : err?.message || "Network request failed",
     };
   }
+  if (timer) clearTimeout(timer);
 
   if (res.status === 401 && allowRefresh) {
     const refreshed = await refreshSessionToken();
@@ -276,6 +308,13 @@ async function applyToIssue(issueId, message, programId) {
       error: "Application message must be at least 10 characters.",
     };
   }
+  if (cleanMsg.length > 2000) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Application message must be 2,000 characters or fewer.",
+    };
+  }
   const pid =
     (await normalizeProgramId(programId)) || (await getDefaultProgramId());
   if (!pid) {
@@ -356,46 +395,80 @@ async function withdrawApplication(programId, issueId, applicationId) {
 }
 
 // ---- targeted repo + issue number lookup & batch apply ---------------------
-async function lookupIssueByNumber(
+// Resolves multiple issue numbers on a single repo efficiently:
+// 1. Runs bounded-parallel search lookups (concurrency 4) and indexes every returned
+//    issue by gitHubIssueNumber into a run-local Map.
+// 2. If any requested numbers are still missing, scans up to 4 pages (limit=100)
+//    ONCE for the whole batch and indexes all returned issues into the same Map,
+//    avoiding N*4 redundant page requests.
+async function lookupIssuesByNumbersBatch(
   programId,
   repoId,
-  issueNumber,
+  issueNumbers,
   { includeBacklog = false } = {},
 ) {
-  const targetNum = Number(issueNumber);
-  if (!Number.isInteger(targetNum) || targetNum <= 0) return null;
-
-  const waveParam = includeBacklog
-    ? ""
-    : `&waveProgramId=${encodeURIComponent(programId)}`;
-  const searchRes = await apiGet(
-    `/issues?limit=25&repoId=${encodeURIComponent(
-      repoId,
-    )}${waveParam}&search=${encodeURIComponent(String(targetNum))}`,
+  const byNumber = new Map();
+  const uniqueNums = Array.from(
+    new Set(
+      (issueNumbers || [])
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n > 0),
+    ),
   );
-  if (searchRes.ok && Array.isArray(searchRes.data?.data)) {
-    const exact = searchRes.data.data.find(
-      (i) => Number(i.gitHubIssueNumber) === targetNum,
-    );
-    if (exact) return exact;
+  if (!uniqueNums.length) return byNumber;
+
+  const filterParams = includeBacklog
+    ? "&mine=true&eligibleForWaveProgram=true"
+    : `&waveProgramId=${encodeURIComponent(programId)}`;
+
+  const indexRows = (rows) => {
+    for (const item of Array.isArray(rows) ? rows : []) {
+      const n = Number(item?.gitHubIssueNumber);
+      if (Number.isInteger(n) && n > 0 && !byNumber.has(n)) {
+        byNumber.set(n, item);
+      }
+    }
+  };
+
+  // Phase 1: bounded parallel exact search (4 in flight at a time)
+  const CONCURRENCY = 4;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < uniqueNums.length) {
+      const targetNum = uniqueNums[cursor++];
+      if (byNumber.has(targetNum)) continue;
+      const searchRes = await apiGet(
+        `/issues?limit=25&repoId=${encodeURIComponent(
+          repoId,
+        )}${filterParams}&search=${encodeURIComponent(String(targetNum))}`,
+      );
+      if (searchRes.ok && Array.isArray(searchRes.data?.data)) {
+        indexRows(searchRes.data.data);
+      }
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, uniqueNums.length) }, worker),
+  );
+
+  // Phase 2: single shared paginated fallback if any numbers weren't returned by search
+  const missing = () => uniqueNums.filter((n) => !byNumber.has(n));
+  if (missing().length > 0) {
+    for (let page = 1; page <= 4; page++) {
+      const pageRes = await apiGet(
+        `/issues?limit=100&page=${page}&repoId=${encodeURIComponent(
+          repoId,
+        )}${filterParams}&sortBy=createdAt`,
+      );
+      if (!pageRes.ok || !Array.isArray(pageRes.data?.data)) break;
+      indexRows(pageRes.data.data);
+      if (missing().length === 0 || !pageRes.data?.pagination?.hasNextPage) {
+        break;
+      }
+    }
   }
 
-  // Fallback: bounded scan of repo issues if search index didn't match exact number
-  for (let page = 1; page <= 4; page++) {
-    const pageRes = await apiGet(
-      `/issues?limit=100&page=${page}&repoId=${encodeURIComponent(
-        repoId,
-      )}${waveParam}&sortBy=createdAt`,
-    );
-    if (!pageRes.ok || !Array.isArray(pageRes.data?.data)) break;
-    const hit = pageRes.data.data.find(
-      (i) => Number(i.gitHubIssueNumber) === targetNum,
-    );
-    if (hit) return hit;
-    if (!pageRes.data?.pagination?.hasNextPage) break;
-  }
-
-  return null;
+  return byNumber;
 }
 
 async function applyTargetedIssues(payload = {}) {
@@ -407,6 +480,10 @@ async function applyTargetedIssues(payload = {}) {
     programId: rawProgramId,
     dryRun = false,
   } = payload;
+
+  if (!dryRun && targetedRunning) {
+    return { ok: false, error: "A targeted apply batch is already running." };
+  }
 
   const numbers = Array.isArray(rawNumbers)
     ? rawNumbers.map(Number).filter((n) => Number.isInteger(n) && n > 0)
@@ -428,80 +505,93 @@ async function applyTargetedIssues(payload = {}) {
       error: "Application message must be at least 10 characters.",
     };
   }
+  if (!dryRun && message.length > 2000) {
+    return {
+      ok: false,
+      error: "Application message must be 2,000 characters or fewer.",
+    };
+  }
 
-  let pid;
+  if (!dryRun) targetedRunning = true;
   try {
-    pid = (await normalizeProgramId(rawProgramId)) || (await ensureProgramId());
-  } catch (err) {
-    return { ok: false, error: err?.message || "Wave program not found" };
-  }
-
-  const resolved = await resolveRepo(pid, repoInput);
-  if (!resolved.ok || !resolved.repo) {
-    return {
-      ok: false,
-      error: resolved.error || "Could not resolve repository.",
-      candidates: resolved.candidates,
-    };
-  }
-  const repo = resolved.repo;
-  const repoKey = (repo.fullName || "").toLowerCase();
-  const maxPerRepo = Math.max(
-    1,
-    Math.min(20, Number(rawMaxPerRepo) || Number(settings.maxPerRepo) || 4),
-  );
-
-  // Check live quota & current pending count on this repo
-  const quotaBefore = await getQuotaDetails(pid);
-  if (!quotaBefore.ok && !dryRun) {
-    return {
-      ok: false,
-      status: quotaBefore.status,
-      error: quotaBefore.error || "Could not read your Drips quota — sign in first.",
-    };
-  }
-  if (quotaBefore.ok) await saveQuotaSnapshot(quotaBefore);
-
-  const { counts: repoPendingCounts, appliedIssueIds } = quotaBefore.ok
-    ? buildPendingRepoCounts(quotaBefore)
-    : { counts: new Map(), appliedIssueIds: new Set() };
-
-  let repoUsed = repoPendingCounts.get(repoKey) || 0;
-  let globalRemaining = quotaBefore.ok ? Number(quotaBefore.remaining ?? 0) : null;
-  const globalLimit = quotaBefore.ok ? Number(quotaBefore.limit ?? 15) : 15;
-
-  const items = [];
-  let applied = 0;
-  let ready = 0;
-  let skipped = 0;
-  let failed = 0;
-  let authStopped = false;
-  const delayMs = Number(settings.bulkDelayMs) || 400;
-
-  for (const num of numbers) {
-    if (authStopped) {
-      failed++;
-      items.push({
-        issueNumber: num,
-        status: "failed",
-        reason: "Stopped due to authorization error.",
-      });
-      continue;
+    let pid;
+    try {
+      pid = (await normalizeProgramId(rawProgramId)) || (await ensureProgramId());
+    } catch (err) {
+      return { ok: false, error: err?.message || "Wave program not found" };
     }
 
-    const issue = await lookupIssueByNumber(pid, repo.repoId, num, {
-      includeBacklog: false,
-    });
-
-    if (!issue) {
-      skipped++;
-      items.push({
-        issueNumber: num,
-        status: "not_found",
-        reason: "Not found in this Wave for this repo.",
-      });
-      continue;
+    const resolved = await resolveRepo(pid, repoInput);
+    if (!resolved.ok || !resolved.repo) {
+      return {
+        ok: false,
+        error: resolved.error || "Could not resolve repository.",
+        candidates: resolved.candidates,
+      };
     }
+    const repo = resolved.repo;
+    const repoKey = (repo.fullName || "").toLowerCase();
+    const maxPerRepo = Math.max(
+      1,
+      Math.min(20, Number(rawMaxPerRepo) || Number(settings.maxPerRepo) || 4),
+    );
+
+    // Fetch live quota AND resolve all requested issue numbers concurrently
+    const [quotaBefore, issueByNumber] = await Promise.all([
+      getQuotaDetails(pid),
+      lookupIssuesByNumbersBatch(pid, repo.repoId, numbers, {
+        includeBacklog: false,
+      }),
+    ]);
+
+    if (!quotaBefore.ok && !dryRun) {
+      return {
+        ok: false,
+        status: quotaBefore.status,
+        error:
+          quotaBefore.error || "Could not read your Drips quota — sign in first.",
+      };
+    }
+    if (quotaBefore.ok) await saveQuotaSnapshot(quotaBefore);
+
+    const { counts: repoPendingCounts, appliedIssueIds } = quotaBefore.ok
+      ? buildPendingRepoCounts(quotaBefore)
+      : { counts: new Map(), appliedIssueIds: new Set() };
+
+    let repoUsed = repoPendingCounts.get(repoKey) || 0;
+    let globalRemaining = quotaBefore.ok ? Number(quotaBefore.remaining ?? 0) : null;
+    const globalLimit = quotaBefore.ok ? Number(quotaBefore.limit ?? 15) : 15;
+
+    const items = [];
+    let applied = 0;
+    let ready = 0;
+    let skipped = 0;
+    let failed = 0;
+    let authStopped = false;
+    const delayMs = Number(settings.bulkDelayMs) || 400;
+
+    for (const num of numbers) {
+      if (authStopped) {
+        failed++;
+        items.push({
+          issueNumber: num,
+          status: "failed",
+          reason: "Stopped due to authorization error.",
+        });
+        continue;
+      }
+
+      const issue = issueByNumber.get(num) || null;
+
+      if (!issue) {
+        skipped++;
+        items.push({
+          issueNumber: num,
+          status: "not_found",
+          reason: "Not found in this Wave for this repo.",
+        });
+        continue;
+      }
 
     const baseItem = {
       issueNumber: num,
@@ -702,10 +792,13 @@ async function applyTargetedIssues(payload = {}) {
     completedAt: Date.now(),
   };
 
-  if (!dryRun) {
-    await S.setLastTargetedReport(report);
+    if (!dryRun) {
+      await S.setLastTargetedReport(report);
+    }
+    return report;
+  } finally {
+    if (!dryRun) targetedRunning = false;
   }
-  return report;
 }
 
 // ---- auto-apply scanner (fixed Favorites repoId queries + per-repo cap) ----
@@ -977,18 +1070,19 @@ async function getMaintainerRepoIssues(programId, repoId, mode = "pending") {
 
   let path;
   if (mode === "backlog") {
+    // Drips requires mine=true&eligibleForWaveProgram=true to list unadded backlog issues on your repos
     path = `/issues?limit=50&repoId=${encodeURIComponent(
       repoId,
-    )}&state=open&isInWaveProgram=false&sortBy=createdAt`;
+    )}&mine=true&eligibleForWaveProgram=true&state=open&isInWaveProgram=false&sortBy=createdAt`;
   } else if (mode === "open") {
     path = `/issues?limit=50&repoId=${encodeURIComponent(
       repoId,
-    )}&waveProgramId=${encodeURIComponent(pid)}&state=open&sortBy=updatedAt`;
+    )}&mine=true&waveProgramId=${encodeURIComponent(pid)}&state=open&sortBy=updatedAt`;
   } else {
     // pending review: open Wave issues with applications and not yet assigned
     path = `/issues?limit=50&repoId=${encodeURIComponent(
       repoId,
-    )}&waveProgramId=${encodeURIComponent(
+    )}&mine=true&waveProgramId=${encodeURIComponent(
       pid,
     )}&state=open&hasApplications=true&applicantAssigned=false&sortBy=updatedAt`;
   }
@@ -1166,6 +1260,9 @@ async function removeIssueFromWave(programId, issueId) {
 }
 
 async function addIssuesToWave(payload = {}) {
+  if (bulkAddRunning) {
+    return { ok: false, error: "A bulk Wave add is already running." };
+  }
   const {
     programId: rawProgramId,
     repoId,
@@ -1178,131 +1275,144 @@ async function addIssuesToWave(payload = {}) {
     return { ok: false, error: "Complexity must be small, medium, or large." };
   }
 
-  let pid;
+  bulkAddRunning = true;
   try {
-    pid = (await normalizeProgramId(rawProgramId)) || (await ensureProgramId());
-  } catch (err) {
-    return { ok: false, error: err?.message || "Wave program not found" };
-  }
-
-  const settings = await S.getSettings();
-  const delayMs = Number(settings.bulkDelayMs) || 350;
-
-  const queue = [];
-  const seenIds = new Set();
-  const results = [];
-  let added = 0;
-  let skipped = 0;
-  let failed = 0;
-
-  for (const item of Array.isArray(directIssues) ? directIssues : []) {
-    if (!item?.id || seenIds.has(item.id)) continue;
-    seenIds.add(item.id);
-    queue.push({
-      id: item.id,
-      issueNumber: item.gitHubIssueNumber ?? item.issueNumber ?? null,
-      title: item.title || "",
-    });
-  }
-
-  const parsedNumbers = Array.isArray(rawNumbers)
-    ? rawNumbers.map(Number).filter((n) => Number.isInteger(n) && n > 0)
-    : S.parseIssueNumbers(rawNumbers);
-
-  if (parsedNumbers.length && !repoId) {
-    return { ok: false, error: "Select a repository before adding issue numbers." };
-  }
-
-  for (const num of parsedNumbers) {
-    const found = await lookupIssueByNumber(pid, repoId, num, {
-      includeBacklog: true,
-    });
-    if (!found) {
-      skipped++;
-      results.push({
-        issueNumber: num,
-        status: "not_found",
-        reason: "Issue not found in Drips for this repo (make sure GitHub synced it).",
-      });
-      continue;
+    let pid;
+    try {
+      pid = (await normalizeProgramId(rawProgramId)) || (await ensureProgramId());
+    } catch (err) {
+      return { ok: false, error: err?.message || "Wave program not found" };
     }
-    if (found.waveProgramId === pid) {
-      skipped++;
-      results.push({
-        issueNumber: num,
-        issueId: found.id,
-        title: found.title,
-        status: "already_in_wave",
-        reason: "Already added to this Wave.",
-      });
-      continue;
-    }
-    if (found.state !== "open") {
-      skipped++;
-      results.push({
-        issueNumber: num,
-        issueId: found.id,
-        title: found.title,
-        status: "closed",
-        reason: `Issue is ${found.state}.`,
-      });
-      continue;
-    }
-    if (!seenIds.has(found.id)) {
-      seenIds.add(found.id);
+
+    const settings = await S.getSettings();
+    const delayMs = Number(settings.bulkDelayMs) || 350;
+
+    const queue = [];
+    const seenIds = new Set();
+    const results = [];
+    let added = 0;
+    let skipped = 0;
+    let failed = 0;
+
+    for (const item of Array.isArray(directIssues) ? directIssues : []) {
+      if (!item?.id || seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
       queue.push({
-        id: found.id,
-        issueNumber: found.gitHubIssueNumber ?? num,
-        title: found.title || "",
+        id: item.id,
+        issueNumber: item.gitHubIssueNumber ?? item.issueNumber ?? null,
+        title: item.title || "",
       });
     }
-  }
 
-  for (const item of queue) {
-    const res = await apiRequest(`/wave-programs/${pid}/issues`, {
-      method: "POST",
-      body: JSON.stringify({ issueId: item.id, complexity }),
-    });
-    if (res.ok) {
-      added++;
-      results.push({
-        issueNumber: item.issueNumber,
-        issueId: item.id,
-        title: item.title,
-        complexity,
-        points: S.complexityToPoints(complexity),
-        status: "added",
-        reason: "",
-      });
-    } else if (res.status === 409) {
-      skipped++;
-      results.push({
-        issueNumber: item.issueNumber,
-        issueId: item.id,
-        title: item.title,
-        status: "already_in_wave",
-        reason: "Already in this Wave.",
-      });
-    } else {
-      failed++;
-      results.push({
-        issueNumber: item.issueNumber,
-        issueId: item.id,
-        title: item.title,
-        status: "failed",
-        reason: res.error || `HTTP ${res.status}`,
-      });
-      if (res.status === 401 || res.status === 403) break;
+    const parsedNumbers = Array.isArray(rawNumbers)
+      ? rawNumbers.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+      : S.parseIssueNumbers(rawNumbers);
+
+    if (parsedNumbers.length && !repoId) {
+      return {
+        ok: false,
+        error: "Select a repository before adding issue numbers.",
+      };
     }
-    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
-  }
 
-  return {
-    ok: true,
-    complexity,
-    summary: { added, skipped, failed, total: results.length },
-    items: results,
-  };
+    const foundByNum = parsedNumbers.length
+      ? await lookupIssuesByNumbersBatch(pid, repoId, parsedNumbers, {
+          includeBacklog: true,
+        })
+      : new Map();
+
+    for (const num of parsedNumbers) {
+      const found = foundByNum.get(num) || null;
+      if (!found) {
+        skipped++;
+        results.push({
+          issueNumber: num,
+          status: "not_found",
+          reason:
+            "Issue not found in Drips for this repo (make sure GitHub synced it).",
+        });
+        continue;
+      }
+      if (found.waveProgramId === pid) {
+        skipped++;
+        results.push({
+          issueNumber: num,
+          issueId: found.id,
+          title: found.title,
+          status: "already_in_wave",
+          reason: "Already added to this Wave.",
+        });
+        continue;
+      }
+      if (found.state !== "open") {
+        skipped++;
+        results.push({
+          issueNumber: num,
+          issueId: found.id,
+          title: found.title,
+          status: "closed",
+          reason: `Issue is ${found.state}.`,
+        });
+        continue;
+      }
+      if (!seenIds.has(found.id)) {
+        seenIds.add(found.id);
+        queue.push({
+          id: found.id,
+          issueNumber: found.gitHubIssueNumber ?? num,
+          title: found.title || "",
+        });
+      }
+    }
+
+    for (const item of queue) {
+      const res = await apiRequest(`/wave-programs/${pid}/issues`, {
+        method: "POST",
+        body: JSON.stringify({ issueId: item.id, complexity }),
+      });
+      if (res.ok) {
+        added++;
+        results.push({
+          issueNumber: item.issueNumber,
+          issueId: item.id,
+          title: item.title,
+          complexity,
+          points: S.complexityToPoints(complexity),
+          status: "added",
+          reason: "",
+        });
+      } else if (res.status === 409) {
+        skipped++;
+        results.push({
+          issueNumber: item.issueNumber,
+          issueId: item.id,
+          title: item.title,
+          status: "already_in_wave",
+          reason: "Already in this Wave.",
+        });
+      } else {
+        failed++;
+        results.push({
+          issueNumber: item.issueNumber,
+          issueId: item.id,
+          title: item.title,
+          status: "failed",
+          reason: res.error || `HTTP ${res.status}`,
+        });
+        if (res.status === 401 || res.status === 403) break;
+      }
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+    }
+
+    return {
+      ok: true,
+      complexity,
+      summary: { added, skipped, failed, total: results.length },
+      items: results,
+    };
+  } finally {
+    bulkAddRunning = false;
+  }
 }
 
 // ---- quota watcher ---------------------------------------------------------
@@ -1382,11 +1492,32 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 // ---- message API -----------------------------------------------------------
+const EXTENSION_ONLY_ACTIONS = new Set([
+  "TARGETED_APPLY",
+  "SCAN_NOW",
+  "WITHDRAW",
+  "MAINTAINER_REPOS",
+  "MAINTAINER_ISSUES",
+  "ISSUE_APPLICANTS",
+  "ACCEPT_APPLICATION",
+  "REJECT_APPLICATION",
+  "UNASSIGN_APPLICATION",
+  "ADD_ISSUES_TO_WAVE",
+  "UPDATE_COMPLEXITY",
+  "REMOVE_ISSUE_FROM_WAVE",
+  "OPEN_SIDEBAR",
+  "OPEN_TAB",
+]);
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
     return false;
   }
   if (!msg || !msg.type) return false;
+  if (EXTENSION_ONLY_ACTIONS.has(msg.type) && !isExtensionSender(sender)) {
+    sendResponse({ ok: false, status: 403, error: "Forbidden sender" });
+    return false;
+  }
 
   switch (msg.type) {
     case "APPLY":
@@ -1482,8 +1613,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       return true;
     case "OPEN_TAB":
-      if (msg.url) chrome.tabs.create({ url: msg.url });
-      sendResponse({ ok: true });
+      if (isSafeHttpsUrl(msg.url)) {
+        chrome.tabs.create({ url: msg.url });
+        sendResponse({ ok: true });
+      } else {
+        sendResponse({ ok: false, error: "Only https:// URLs can be opened." });
+      }
       return false;
     default:
       return false;

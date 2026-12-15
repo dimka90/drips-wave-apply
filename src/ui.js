@@ -46,6 +46,36 @@
     return "";
   }
 
+  // Non-blocking inline 2-click confirmation (replaces modal window.confirm in Side Panel)
+  function wireInlineConfirm(btn, confirmLabel, action) {
+    let armed = false;
+    let timer = null;
+    const origLabel = btn.textContent;
+
+    function reset() {
+      armed = false;
+      clearTimeout(timer);
+      timer = null;
+      if (btn.isConnected && !btn.disabled) {
+        btn.textContent = origLabel;
+      }
+    }
+
+    btn.addEventListener("click", async () => {
+      if (!armed) {
+        armed = true;
+        btn.textContent = confirmLabel;
+        clearTimeout(timer);
+        timer = setTimeout(reset, 3500);
+        return;
+      }
+      clearTimeout(timer);
+      timer = null;
+      armed = false;
+      await action(reset);
+    });
+  }
+
   function init({ quota = false } = {}) {
     const $ = (id) => document.getElementById(id);
     const messageEl = $("message");
@@ -60,6 +90,8 @@
     let programId = null;
     let lastReport = null;
 
+    let activeRole = "contributor";
+
     // Maintainer state
     const mnt = {
       loaded: false,
@@ -68,6 +100,7 @@
       mode: "pending", // "pending" | "open" | "backlog"
       issues: [],
       backlogIssues: [],
+      backlogTotal: 0,
       selectedBacklogIds: new Set(),
       expandedIssueId: null,
       applicantsByIssue: new Map(),
@@ -83,8 +116,14 @@
       const hint = $("msgCharHint");
       if (!hint || !messageEl) return;
       const len = messageEl.value.trim().length;
-      hint.textContent = len < 10 ? `${len}/10 min` : `${len} chars`;
-      hint.classList.toggle("warn", len < 10);
+      if (len < 10) {
+        hint.textContent = `${len}/10 min`;
+      } else if (len > 2000) {
+        hint.textContent = `${len}/2000 max`;
+      } else {
+        hint.textContent = `${len} chars`;
+      }
+      hint.classList.toggle("warn", len < 10 || len > 2000);
     }
 
     async function resolveProgram() {
@@ -123,6 +162,7 @@
 
     function switchRoleTab(role) {
       const isMnt = role === "maintainer";
+      activeRole = isMnt ? "maintainer" : "contributor";
       if (tabContributor) {
         tabContributor.classList.toggle("active", !isMnt);
         tabContributor.setAttribute("aria-selected", String(!isMnt));
@@ -133,7 +173,7 @@
       }
       if (viewContributor) viewContributor.classList.toggle("hidden", isMnt);
       if (viewMaintainer) viewMaintainer.classList.toggle("hidden", !isMnt);
-      S.setLocal({ activeRoleTab: role }).catch?.(() => {});
+      S.setLocal({ activeRoleTab: activeRole }).catch?.(() => {});
       if (isMnt && !mnt.loaded) {
         loadMaintainerRepos();
       }
@@ -315,6 +355,12 @@
           "err",
         );
       }
+      if (!dryRun && message.length > 2000) {
+        return setStatus(
+          "Application message must be 2,000 characters or fewer.",
+          "err",
+        );
+      }
 
       await resolveProgram();
       await S.saveSettings({ message, maxPerRepo });
@@ -384,21 +430,12 @@
     });
 
     // ---- Current page + base controls -------------------------------------
-    async function initPage() {
-      settings = await S.getSettings();
-      if (messageEl) {
-        messageEl.value = settings.message;
-        updateMsgCharHint();
-      }
-      if (targetMaxPerRepoEl) {
-        targetMaxPerRepoEl.value = String(settings.maxPerRepo || 4);
-      }
-
+    async function refreshActiveTabContext() {
       const tabs = await chrome.tabs.query({
         active: true,
         currentWindow: true,
       });
-      activeTab = tabs[0];
+      activeTab = tabs[0] || null;
       ctx = activeTab ? S.parseWaveContext(activeTab.url) : null;
       await resolveProgram();
 
@@ -418,7 +455,19 @@
           applyBtn.disabled = true;
         }
       }
+    }
 
+    async function initPage() {
+      settings = await S.getSettings();
+      if (messageEl) {
+        messageEl.value = settings.message;
+        updateMsgCharHint();
+      }
+      if (targetMaxPerRepoEl) {
+        targetMaxPerRepoEl.value = String(settings.maxPerRepo || 4);
+      }
+
+      await refreshActiveTabContext();
       renderFavoriteChips();
 
       if (quota) {
@@ -485,6 +534,12 @@
       if (message.length < 10) {
         return setStatus(
           "Application message must be at least 10 characters.",
+          "err",
+        );
+      }
+      if (message.length > 2000) {
+        return setStatus(
+          "Application message must be 2,000 characters or fewer.",
           "err",
         );
       }
@@ -677,23 +732,25 @@
         withdraw.type = "button";
         withdraw.className = "btn tiny";
         withdraw.textContent = "Withdraw";
-        withdraw.addEventListener("click", async () => {
-          const accepted = app.status === "accepted";
-          const msg = accepted
-            ? "Withdraw this application? You will be unassigned from the issue."
-            : "Withdraw this application? This frees a slot.";
-          if (!window.confirm(msg)) return;
-          withdraw.disabled = true;
-          withdraw.textContent = "…";
-          const res = await S.withdrawApplication(pid, app.issue?.id, app.id);
-          if (res.ok) {
-            setStatus("Application withdrawn — slot freed.", "ok");
-          } else {
-            setStatus("Withdraw failed: " + (res.error || res.status), "err");
-          }
-          await renderQuota();
-          await renderAuto();
-        });
+        const accepted = app.status === "accepted";
+        wireInlineConfirm(
+          withdraw,
+          accepted ? "Unassign?" : "Confirm?",
+          async (reset) => {
+            withdraw.disabled = true;
+            withdraw.textContent = "…";
+            const res = await S.withdrawApplication(pid, app.issue?.id, app.id);
+            if (res.ok) {
+              setStatus("Application withdrawn — slot freed.", "ok");
+            } else {
+              withdraw.disabled = false;
+              reset();
+              setStatus("Withdraw failed: " + (res.error || res.status), "err");
+            }
+            await renderQuota();
+            await renderAuto();
+          },
+        );
 
         row.append(main, withdraw);
         list.appendChild(row);
@@ -925,6 +982,7 @@
           return;
         }
         mnt.backlogIssues = res.issues || [];
+        mnt.backlogTotal = Number(res.total ?? mnt.backlogIssues.length);
         mnt.selectedBacklogIds.clear();
         renderBacklogList();
         return;
@@ -1087,17 +1145,16 @@
           rmBtn.className = "btn tiny";
           rmBtn.textContent = "Remove";
           rmBtn.title = "Remove issue from this Wave";
-          rmBtn.addEventListener("click", async () => {
-            if (!window.confirm(`Remove #${issue.gitHubIssueNumber} from this Wave?`)) {
-              return;
-            }
+          wireInlineConfirm(rmBtn, "Remove?", async (reset) => {
             rmBtn.disabled = true;
+            rmBtn.textContent = "…";
             const r = await S.removeIssueFromWave(programId, issue.id);
             if (r.ok) {
               setStatus(`Removed #${issue.gitHubIssueNumber} from Wave.`, "ok");
               await loadMaintainerRepos();
             } else {
               rmBtn.disabled = false;
+              reset();
               setStatus(r.error || "Could not remove issue.", "err");
             }
           });
@@ -1240,14 +1297,7 @@
         assignBtn.type = "button";
         assignBtn.className = "btn tiny ok-btn";
         assignBtn.textContent = `Assign @${uname}`;
-        assignBtn.addEventListener("click", async () => {
-          if (
-            !window.confirm(
-              `Assign @${uname} to #${issue.gitHubIssueNumber}?`,
-            )
-          ) {
-            return;
-          }
+        wireInlineConfirm(assignBtn, "Confirm Assign?", async (reset) => {
           assignBtn.disabled = true;
           assignBtn.textContent = "Assigning…";
           const r = await S.acceptApplication(programId, issue.id, app.id);
@@ -1256,11 +1306,12 @@
               `Assigned @${uname} to #${issue.gitHubIssueNumber}.`,
               "ok",
             );
+            mnt.expandedIssueId = null;
             mnt.applicantsByIssue.delete(issue.id);
             await loadMaintainerRepos();
           } else {
             assignBtn.disabled = false;
-            assignBtn.textContent = `Assign @${uname}`;
+            reset();
             setStatus(r.error || "Assign failed.", "err");
           }
         });
@@ -1270,9 +1321,9 @@
         rejectBtn.type = "button";
         rejectBtn.className = "btn tiny danger-btn";
         rejectBtn.textContent = "Reject";
-        rejectBtn.addEventListener("click", async () => {
-          if (!window.confirm(`Reject @${uname}'s application?`)) return;
+        wireInlineConfirm(rejectBtn, "Confirm Reject?", async (reset) => {
           rejectBtn.disabled = true;
+          rejectBtn.textContent = "…";
           const r = await S.rejectApplication(programId, issue.id, app.id);
           if (r.ok) {
             setStatus(`Rejected @${uname}.`, "ok");
@@ -1284,6 +1335,7 @@
             renderMaintainerIssues();
           } else {
             rejectBtn.disabled = false;
+            reset();
             setStatus(r.error || "Reject failed.", "err");
           }
         });
@@ -1293,15 +1345,9 @@
         unassignBtn.type = "button";
         unassignBtn.className = "btn tiny danger-btn";
         unassignBtn.textContent = "Unassign";
-        unassignBtn.addEventListener("click", async () => {
-          if (
-            !window.confirm(
-              `Unassign @${uname} from #${issue.gitHubIssueNumber}?`,
-            )
-          ) {
-            return;
-          }
+        wireInlineConfirm(unassignBtn, "Confirm Unassign?", async (reset) => {
           unassignBtn.disabled = true;
+          unassignBtn.textContent = "…";
           const r = await S.unassignApplication(programId, issue.id, app.id);
           if (r.ok) {
             setStatus(`Unassigned @${uname}.`, "ok");
@@ -1309,6 +1355,7 @@
             await loadMaintainerRepos();
           } else {
             unassignBtn.disabled = false;
+            reset();
             setStatus(r.error || "Unassign failed.", "err");
           }
         });
@@ -1409,6 +1456,12 @@
         row.append(cb, main);
         mntBacklogList.appendChild(row);
       }
+      if (mnt.backlogTotal > mnt.backlogIssues.length) {
+        const note = document.createElement("div");
+        note.className = "empty";
+        note.textContent = `Showing latest ${mnt.backlogIssues.length} of ${mnt.backlogTotal} backlog issues — paste any older issue # above.`;
+        mntBacklogList.appendChild(note);
+      }
       updateBulkAddEstimate();
     }
 
@@ -1504,9 +1557,35 @@
       $("mntAddReport")?.classList.add("hidden");
     });
 
-    setInterval(() => {
+    // Keep "Current Drips Page" fresh as the user navigates tabs in the Side Panel
+    if (quota && chrome.tabs) {
+      chrome.tabs.onActivated?.addListener(() => {
+        if (!document.hidden) refreshActiveTabContext();
+      });
+      chrome.tabs.onUpdated?.addListener((tabId, changeInfo) => {
+        if (
+          !document.hidden &&
+          activeTab?.id === tabId &&
+          (changeInfo.url || changeInfo.status === "complete")
+        ) {
+          refreshActiveTabContext();
+        }
+      });
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
       renderAuto();
-      if (quota) renderQuota();
+      if (quota && activeRole === "contributor") {
+        renderQuota();
+        refreshActiveTabContext();
+      }
+    });
+
+    setInterval(() => {
+      if (document.hidden) return;
+      renderAuto();
+      if (quota && activeRole === "contributor") renderQuota();
     }, 20000);
 
     initPage();

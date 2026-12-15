@@ -295,9 +295,17 @@
     }
 
     let observer = null;
+    let scanRaf = null;
+    function scheduleScan() {
+      if (scanRaf !== null) return;
+      scanRaf = requestAnimationFrame(() => {
+        scanRaf = null;
+        if (!document.hidden) scanRows();
+      });
+    }
     function observeRows() {
       if (observer) return;
-      observer = new MutationObserver(() => scanRows());
+      observer = new MutationObserver(scheduleScan);
       observer.observe(document.body, { childList: true, subtree: true });
     }
 
@@ -401,10 +409,20 @@
       if (e.target === backdrop) close();
     });
 
+    let finished = false;
     runBtn.addEventListener("click", async () => {
+      if (finished) {
+        close();
+        return;
+      }
       const message = textarea.value.trim();
-      if (!message) {
-        statusEl.textContent = "Write a message first.";
+      if (message.length < 10) {
+        statusEl.textContent = "Application message must be at least 10 characters.";
+        statusEl.className = "dwa-status err";
+        return;
+      }
+      if (message.length > 2000) {
+        statusEl.textContent = "Application message must be 2,000 characters or fewer.";
         statusEl.className = "dwa-status err";
         return;
       }
@@ -449,11 +467,11 @@
         }
       }
 
+      finished = true;
       statusEl.textContent = `Done — ${ok} applied, ${fail} failed.`;
       statusEl.className = "dwa-status " + (fail ? "info" : "ok");
       runBtn.disabled = false;
       runBtn.textContent = "Close";
-      runBtn.addEventListener("click", close, { once: true });
       Bulk.clearSelection();
     });
 
@@ -500,5 +518,10 @@
   }
 
   tick();
-  setInterval(tick, 1200);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) tick();
+  });
+  setInterval(() => {
+    if (!document.hidden) tick();
+  }, 1500);
 })();

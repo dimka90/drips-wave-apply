@@ -37,7 +37,7 @@ node tests/run-tests.mjs
 ## Permissions
 
 - `storage` — settings, favorites, history, last targeted apply report
-- `activeTab` / `scripting` — detect active Drips Wave tab
+- `activeTab` — detect active Drips Wave tab
 - `alarms` — scheduled auto-apply scans and quota watcher
 - `sidePanel` — Contributor & Maintainer sidebar UI
 - Host access: `https://www.drips.network/*`, `https://wave-api.drips.network/*`

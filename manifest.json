@@ -3,7 +3,7 @@
   "name": "Drips Wave Apply",
   "version": "2.0.0",
   "description": "Contributor & Maintainer assistant for Drips Wave: targeted repo + issue # apply with live reports, quota/per-repo caps, applicant triage with OSS metrics, and bulk Wave issue management.",
-  "permissions": ["storage", "activeTab", "scripting", "alarms", "sidePanel"],
+  "permissions": ["storage", "activeTab", "alarms", "sidePanel"],
   "host_permissions": [
     "https://www.drips.network/*",
     "https://wave-api.drips.network/*"
