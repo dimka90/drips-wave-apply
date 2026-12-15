@@ -59,6 +59,11 @@
             <small>Safety cap to avoid bursts and rate limits.</small>
           </label>
           <label class="field">
+            <span>Max pending per repo</span>
+            <input type="number" id="maxPerRepo" min="1" max="20" step="1" value="4" />
+            <small>Drips allows up to 4 pending applications per repo.</small>
+          </label>
+          <label class="field">
             <span>Wave program slug</span>
             <div class="inline">
               <input type="text" id="programSlug" placeholder="stellar" />

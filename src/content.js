@@ -26,7 +26,7 @@
   function issueKey() {
     const ctx = currentContext();
     if (!ctx) return null;
-    return ctx.programSlug + "|" + (ctx.issueId || "list");
+    return (ctx.programSlug || ctx.viewRole || "wave") + "|" + (ctx.issueId || "list");
   }
 
   async function tick() {
@@ -44,16 +44,20 @@
     currentProgramId = null;
 
     const ctx = currentContext();
-    if (ctx?.programSlug) {
-      const resolved = await S.resolveProgramId(ctx.programSlug);
-      if (resolved.ok) currentProgramId = resolved.programId;
+    if (ctx.viewRole === "maintainers") {
+      panel.hide();
+      Bulk.teardown();
+      return;
     }
+    const slug = ctx?.programSlug || settings.autoApply?.programSlug || "stellar";
+    const resolved = await S.resolveProgramId(slug);
+    if (resolved.ok) currentProgramId = resolved.programId;
     if (ctx.isIssueDetail) {
       Bulk.teardown();
       panel.show(ctx.issueId);
     } else {
       panel.hide();
-      Bulk.mount(ctx.programSlug);
+      Bulk.mount(slug);
     }
   }
 
@@ -106,8 +110,8 @@
     applyBtn.addEventListener("click", async () => {
       if (!issueId) return;
       const message = textarea.value.trim();
-      if (!message) {
-        setStatus("Write a message first.", "err");
+      if (message.length < 10) {
+        setStatus("Application message must be at least 10 characters.", "err");
         return;
       }
       applyBtn.disabled = true;
@@ -146,10 +150,11 @@
     }
 
     function show(id) {
+      const changed = issueId !== id;
       issueId = id;
       el.style.display = "";
       meta.textContent = "Issue " + id;
-      if (!countFetched) {
+      if (changed || !countFetched) {
         countFetched = true;
         loadCount(id);
       }
@@ -158,7 +163,8 @@
     async function loadCount(id) {
       const ctx = currentContext();
       if (!ctx) return;
-      const prog = await S.resolveProgramId(ctx.programSlug);
+      const slug = ctx.programSlug || settings.autoApply?.programSlug || "stellar";
+      const prog = await S.resolveProgramId(slug);
       if (!prog.ok) return;
       const counts = await S.fetchApplierCount(prog.programId, id);
       if (counts.ok && id === issueId) {

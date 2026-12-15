@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Drips Wave Apply",
-  "version": "1.2.1",
-  "description": "Apply to Drips Wave issues from a popup or sidebar, with quota-aware auto-apply, favorite repos, bulk apply, and reusable messages.",
+  "version": "2.0.0",
+  "description": "Contributor & Maintainer assistant for Drips Wave: targeted repo + issue # apply with live reports, quota/per-repo caps, applicant triage with OSS metrics, and bulk Wave issue management.",
   "permissions": ["storage", "activeTab", "scripting", "alarms", "sidePanel"],
   "host_permissions": [
     "https://www.drips.network/*",

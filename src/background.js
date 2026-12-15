@@ -1,5 +1,6 @@
-// Service worker: performs privileged network calls (cookie-authenticated POST
-// plus public API lookups) and runs the scheduled auto-apply scanner.
+// Service worker: performs cookie-authenticated Drips Wave API calls (with
+// single-flight 401 refresh), runs Targeted Repo + Issue # Apply, fixed
+// quota-aware Auto-Apply, and Maintainer Dashboard / Triage / Bulk Add APIs.
 
 importScripts("lib.js");
 
@@ -9,20 +10,85 @@ const ALARM = "dripsAutoApplyScan";
 const ALARM_QUOTA = "dripsQuotaWatch";
 const UUID_RE = S.UUID_RE;
 const programIdCache = new Map();
+const metricsCache = new Map(); // userId -> { at, metrics }
+const METRICS_TTL_MS = 5 * 60 * 1000;
 let scanning = false;
+let refreshInFlight = null;
 
 // ---- network helpers -------------------------------------------------------
-async function apiRequest(path, options = {}) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    credentials: "include",
-    ...options,
-  });
+function extractError(data, status) {
+  if (data && typeof data === "object") {
+    if (data.code === "liveness_checkpoint_required") {
+      return "Drips requires a quick identity check — open drips.network/wave/checkpoint.";
+    }
+    if (data.code === "unverified_email") {
+      return "Verify your GitHub primary email address before applying.";
+    }
+    return data.error || data.message || `HTTP ${status}`;
+  }
+  if (typeof data === "string" && data.trim()) {
+    return data.trim().slice(0, 220);
+  }
+  if (status === 401) return "Not logged in to Drips — open drips.network/wave and sign in.";
+  if (status === 403) return "Action not permitted (403) — check your Drips session or repo access.";
+  if (status === 409) return "Conflict — already applied or already in Wave (409).";
+  if (status === 429) return "Rate limited by Drips (429) — slow down and retry shortly.";
+  return `HTTP ${status}`;
+}
+
+async function refreshSessionToken() {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/auth/token/refresh`, {
+        method: "POST",
+        credentials: "include",
+      });
+      return res.ok;
+    } catch (_) {
+      return false;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+}
+
+async function apiRequest(path, options = {}, allowRefresh = true) {
+  const headers = { ...(options.headers || {}) };
+  if (options.body !== undefined && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  let res;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      credentials: "include",
+      ...options,
+      headers,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: err?.message || "Network request failed",
+    };
+  }
+
+  if (res.status === 401 && allowRefresh) {
+    const refreshed = await refreshSessionToken();
+    if (refreshed) {
+      return apiRequest(path, options, false);
+    }
+  }
+
   let data = null;
   const text = await res.text();
   if (text) {
     try {
       data = JSON.parse(text);
-    } catch (e) {
+    } catch (_) {
       data = text;
     }
   }
@@ -35,54 +101,34 @@ async function apiRequest(path, options = {}) {
 }
 
 function apiGet(path) {
-  return apiRequest(path);
+  return apiRequest(path, { method: "GET" });
 }
 
-function extractError(data, status) {
-  if (data && typeof data === "object") {
-    return data.error || data.message || `HTTP ${status}`;
-  }
-  if (typeof data === "string" && data.trim()) {
-    return data.trim().slice(0, 200);
-  }
-  if (status === 401) return "Not logged in to Drips (401)";
-  return `HTTP ${status}`;
-}
-
-async function applyToIssue(issueId, message, programId) {
-  if (!UUID_RE.test(String(issueId || ""))) {
-    return { ok: false, status: 0, error: "Invalid issue id" };
-  }
-  const pid = (await normalizeProgramId(programId)) || (await getDefaultProgramId());
-  if (!pid) {
-    return { ok: false, status: 0, error: "Could not resolve Wave program" };
-  }
-  const res = await fetch(
-    `${API_BASE}/wave-programs/${pid}/issues/${issueId}/applications`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "include",
-      body: JSON.stringify({ applicationText: message || "" }),
-    },
-  );
-  let data = null;
-  const text = await res.text();
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch (e) {
-      data = text;
-    }
-  }
+function mapRepoRecord(r) {
+  const repoObj = r?.repo || r || {};
   return {
-    ok: res.ok,
-    status: res.status,
-    error: res.ok ? null : extractError(data, res.status),
-    data,
+    waveProgramRepoId: r?.id || null,
+    waveProgramId: r?.waveProgramId || null,
+    status: r?.status || "approved",
+    repoId: repoObj.id || r?.id || null,
+    fullName: repoObj.gitHubRepoFullName || "",
+    name: repoObj.gitHubRepoName || "",
+    url: repoObj.gitHubRepoUrl || "",
+    description: (repoObj.description || "").slice(0, 160),
+    stars: repoObj.stargazersCount || 0,
+    issueCount: r?.issueCount || 0,
+    pointsUsed: r?.pointsUsed ?? null,
+    pointsBudget: r?.pointsBudget ?? null,
+    pointsRemaining: r?.pointsRemaining ?? null,
+    orgPointsUsed: r?.orgPointsUsed ?? null,
+    orgPointsBudget: r?.orgPointsBudget ?? null,
+    orgPointsRemaining: r?.orgPointsRemaining ?? null,
+    orgLogin: repoObj.org?.gitHubOrgLogin || "",
+    orgId: repoObj.org?.id || null,
   };
 }
 
+// ---- program & repo resolution ---------------------------------------------
 async function getDefaultProgramId() {
   const r = await resolveProgramId("stellar");
   return r.ok ? r.programId : null;
@@ -90,50 +136,20 @@ async function getDefaultProgramId() {
 
 async function resolveProgramId(slug) {
   if (!slug) return { ok: false, error: "Missing slug" };
-  if (programIdCache.has(slug)) {
-    return { ok: true, programId: programIdCache.get(slug) };
+  const clean = String(slug).trim().toLowerCase();
+  if (clean === "contributors" || clean === "maintainers") {
+    return resolveProgramId("stellar");
   }
-  const res = await apiGet(`/wave-programs/${encodeURIComponent(slug)}`);
+  if (programIdCache.has(clean)) {
+    return { ok: true, programId: programIdCache.get(clean) };
+  }
+  const res = await apiGet(`/wave-programs/${encodeURIComponent(clean)}`);
   if (!res.ok) return { ok: false, status: res.status, error: res.error };
   if (res.data && res.data.id) {
-    programIdCache.set(slug, res.data.id);
+    programIdCache.set(clean, res.data.id);
     return { ok: true, programId: res.data.id };
   }
   return { ok: false, error: "Program not found" };
-}
-
-async function applicantCount(programId, issueId) {
-  if (!programId || !issueId) return { ok: false, error: "Missing params" };
-  const pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
-  const res = await apiGet(
-    `/wave-programs/${pid}/issues/${issueId}/applications`,
-  );
-  if (!res.ok) return res;
-  const count = Array.isArray(res.data?.data) ? res.data.data.length : 0;
-  return { ok: true, count };
-}
-
-async function searchRepos(programId, query) {
-  const pid = await normalizeProgramId(programId);
-  if (!pid) return { ok: false, error: "Wave program not found" };
-  const q = String(query || "").trim();
-  const path = `/wave-programs/${pid}/repos?limit=25${
-    q ? `&search=${encodeURIComponent(q)}` : ""
-  }`;
-  const res = await apiGet(path);
-  if (!res.ok) return res;
-  const rows = Array.isArray(res.data?.data) ? res.data.data : [];
-  const repos = rows.map((r) => ({
-    repoId: r.repo?.id || r.id,
-    fullName: r.repo?.gitHubRepoFullName || "",
-    name: r.repo?.gitHubRepoName || "",
-    url: r.repo?.gitHubRepoUrl || "",
-    description: (r.repo?.description || "").slice(0, 160),
-    stars: r.repo?.stargazersCount || 0,
-    issueCount: r.issueCount || 0,
-    pointsRemaining: r.pointsRemaining,
-  }));
-  return { ok: true, repos, total: res.data?.pagination?.total || repos.length };
 }
 
 async function normalizeProgramId(value) {
@@ -146,10 +162,142 @@ async function normalizeProgramId(value) {
 
 async function ensureProgramId() {
   const auto = await S.getAutoSettings();
-  const pid = await normalizeProgramId(auto.programId || auto.programSlug || "stellar");
+  const pid = await normalizeProgramId(
+    auto.programId || auto.programSlug || "stellar",
+  );
   if (!pid) throw new Error("Wave program not found");
   if (pid !== auto.programId) await S.saveAutoSettings({ programId: pid });
   return pid;
+}
+
+async function searchRepos(programId, query) {
+  const pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  if (!pid) return { ok: false, error: "Wave program not found" };
+  const q = String(query || "").trim();
+  const path = `/wave-programs/${pid}/repos?limit=50${
+    q ? `&search=${encodeURIComponent(q)}` : ""
+  }`;
+  const res = await apiGet(path);
+  if (!res.ok) return res;
+  const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+  const repos = rows.map(mapRepoRecord);
+  return { ok: true, repos, total: res.data?.pagination?.total || repos.length };
+}
+
+async function resolveRepo(programId, rawInput) {
+  const text = String(rawInput || "").trim();
+  if (!text) return { ok: false, error: "Enter a repo URL or owner/repo." };
+
+  let pid;
+  try {
+    pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  } catch (err) {
+    return { ok: false, error: err?.message || "Wave program not found" };
+  }
+
+  const parsed = S.parseRepoInput(text);
+  if (parsed) {
+    // 1. Exact authenticated lookup by owner/repo fullName
+    const exact = await apiGet(
+      `/wave-programs/${pid}/repos/applications?repoFullNames=${encodeURIComponent(
+        parsed.displayFullName,
+      )}`,
+    );
+    if (exact.ok && Array.isArray(exact.data?.data)) {
+      const hit = exact.data.data.find(
+        (r) =>
+          (r.repo?.gitHubRepoFullName || "").toLowerCase() === parsed.fullName,
+      );
+      if (hit) {
+        return { ok: true, repo: mapRepoRecord(hit) };
+      }
+    }
+
+    // 2. Public search by repo name (paginated up to 3 pages)
+    for (let page = 1; page <= 3; page++) {
+      const res = await apiGet(
+        `/wave-programs/${pid}/repos?limit=50&page=${page}&search=${encodeURIComponent(
+          parsed.name,
+        )}`,
+      );
+      if (!res.ok) {
+        if (page === 1) return res;
+        break;
+      }
+      const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+      const hit = rows.find(
+        (r) =>
+          (r.repo?.gitHubRepoFullName || "").toLowerCase() === parsed.fullName,
+      );
+      if (hit) {
+        return { ok: true, repo: mapRepoRecord(hit) };
+      }
+      if (!res.data?.pagination?.hasNextPage) break;
+    }
+    return {
+      ok: false,
+      error: `${parsed.displayFullName} was not found in approved repos for this Wave.`,
+    };
+  }
+
+  // Fallback for bare repo name without owner
+  const res = await searchRepos(pid, text);
+  if (!res.ok) return res;
+  const lower = text.toLowerCase();
+  const exactName = res.repos.filter(
+    (r) => r.name.toLowerCase() === lower || r.fullName.toLowerCase() === lower,
+  );
+  if (exactName.length === 1) {
+    return { ok: true, repo: exactName[0] };
+  }
+  if (res.repos.length === 1) {
+    return { ok: true, repo: res.repos[0] };
+  }
+  if (res.repos.length > 1) {
+    return {
+      ok: false,
+      error: `Multiple repos match "${text}" — use owner/repo (e.g. ${res.repos[0].fullName}).`,
+      candidates: res.repos.slice(0, 6),
+    };
+  }
+  return { ok: false, error: `No approved repo found matching "${text}".` };
+}
+
+// ---- contributor core calls ------------------------------------------------
+async function applyToIssue(issueId, message, programId) {
+  if (!UUID_RE.test(String(issueId || ""))) {
+    return { ok: false, status: 0, error: "Invalid issue id" };
+  }
+  const cleanMsg = String(message || "").trim();
+  if (cleanMsg.length < 10) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Application message must be at least 10 characters.",
+    };
+  }
+  const pid =
+    (await normalizeProgramId(programId)) || (await getDefaultProgramId());
+  if (!pid) {
+    return { ok: false, status: 0, error: "Could not resolve Wave program" };
+  }
+  return apiRequest(`/wave-programs/${pid}/issues/${issueId}/applications`, {
+    method: "POST",
+    body: JSON.stringify({ applicationText: cleanMsg }),
+  });
+}
+
+async function applicantCount(programId, issueId) {
+  if (!issueId) return { ok: false, error: "Missing issueId" };
+  const pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  const res = await apiGet(
+    `/wave-programs/${pid}/issues/${issueId}/applications?limit=50`,
+  );
+  if (!res.ok) return res;
+  const total =
+    res.data?.pagination?.total ??
+    (Array.isArray(res.data?.data) ? res.data.data.length : 0);
+  return { ok: true, count: total };
 }
 
 async function getQuota(programId) {
@@ -170,8 +318,24 @@ async function saveQuotaSnapshot(quota) {
   await S.setAutoQuota({ ...quota, at: Date.now() });
 }
 
+function buildPendingRepoCounts(quotaDetails) {
+  const counts = new Map();
+  const appliedIssueIds = new Set();
+  const apps = Array.isArray(quotaDetails?.applications)
+    ? quotaDetails.applications
+    : [];
+  for (const app of apps) {
+    if (app.issue?.id) appliedIssueIds.add(app.issue.id);
+    if (app.countsTowardQuota === false) continue;
+    const fullName = (app.issue?.repo?.gitHubRepoFullName || "").toLowerCase();
+    if (!fullName) continue;
+    counts.set(fullName, (counts.get(fullName) || 0) + 1);
+  }
+  return { counts, appliedIssueIds };
+}
+
 async function withdrawApplication(programId, issueId, applicationId) {
-  if (!programId || !issueId || !applicationId) {
+  if (!issueId || !applicationId) {
     return { ok: false, error: "Missing withdraw parameters" };
   }
   const pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
@@ -180,7 +344,7 @@ async function withdrawApplication(programId, issueId, applicationId) {
     { method: "POST" },
   );
   if (res.ok) {
-    const details = await getQuotaDetails(programId);
+    const details = await getQuotaDetails(pid);
     if (details.ok) await saveQuotaSnapshot(details);
     await S.pushAutoLog({
       kind: "summary",
@@ -191,11 +355,365 @@ async function withdrawApplication(programId, issueId, applicationId) {
   return res;
 }
 
-// ---- auto-apply scanner ----------------------------------------------------
+// ---- targeted repo + issue number lookup & batch apply ---------------------
+async function lookupIssueByNumber(
+  programId,
+  repoId,
+  issueNumber,
+  { includeBacklog = false } = {},
+) {
+  const targetNum = Number(issueNumber);
+  if (!Number.isInteger(targetNum) || targetNum <= 0) return null;
+
+  const waveParam = includeBacklog
+    ? ""
+    : `&waveProgramId=${encodeURIComponent(programId)}`;
+  const searchRes = await apiGet(
+    `/issues?limit=25&repoId=${encodeURIComponent(
+      repoId,
+    )}${waveParam}&search=${encodeURIComponent(String(targetNum))}`,
+  );
+  if (searchRes.ok && Array.isArray(searchRes.data?.data)) {
+    const exact = searchRes.data.data.find(
+      (i) => Number(i.gitHubIssueNumber) === targetNum,
+    );
+    if (exact) return exact;
+  }
+
+  // Fallback: bounded scan of repo issues if search index didn't match exact number
+  for (let page = 1; page <= 4; page++) {
+    const pageRes = await apiGet(
+      `/issues?limit=100&page=${page}&repoId=${encodeURIComponent(
+        repoId,
+      )}${waveParam}&sortBy=createdAt`,
+    );
+    if (!pageRes.ok || !Array.isArray(pageRes.data?.data)) break;
+    const hit = pageRes.data.data.find(
+      (i) => Number(i.gitHubIssueNumber) === targetNum,
+    );
+    if (hit) return hit;
+    if (!pageRes.data?.pagination?.hasNextPage) break;
+  }
+
+  return null;
+}
+
+async function applyTargetedIssues(payload = {}) {
+  const {
+    repoInput,
+    issueNumbers: rawNumbers,
+    message: rawMessage,
+    maxPerRepo: rawMaxPerRepo,
+    programId: rawProgramId,
+    dryRun = false,
+  } = payload;
+
+  const numbers = Array.isArray(rawNumbers)
+    ? rawNumbers.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+    : S.parseIssueNumbers(rawNumbers);
+  if (!numbers.length) {
+    return {
+      ok: false,
+      error: "Enter at least one issue number (e.g. 200, 300, 400 or 1254-1257).",
+    };
+  }
+
+  const settings = await S.getSettings();
+  const message = String(
+    rawMessage !== undefined ? rawMessage : settings.message || "",
+  ).trim();
+  if (!dryRun && message.length < 10) {
+    return {
+      ok: false,
+      error: "Application message must be at least 10 characters.",
+    };
+  }
+
+  let pid;
+  try {
+    pid = (await normalizeProgramId(rawProgramId)) || (await ensureProgramId());
+  } catch (err) {
+    return { ok: false, error: err?.message || "Wave program not found" };
+  }
+
+  const resolved = await resolveRepo(pid, repoInput);
+  if (!resolved.ok || !resolved.repo) {
+    return {
+      ok: false,
+      error: resolved.error || "Could not resolve repository.",
+      candidates: resolved.candidates,
+    };
+  }
+  const repo = resolved.repo;
+  const repoKey = (repo.fullName || "").toLowerCase();
+  const maxPerRepo = Math.max(
+    1,
+    Math.min(20, Number(rawMaxPerRepo) || Number(settings.maxPerRepo) || 4),
+  );
+
+  // Check live quota & current pending count on this repo
+  const quotaBefore = await getQuotaDetails(pid);
+  if (!quotaBefore.ok && !dryRun) {
+    return {
+      ok: false,
+      status: quotaBefore.status,
+      error: quotaBefore.error || "Could not read your Drips quota — sign in first.",
+    };
+  }
+  if (quotaBefore.ok) await saveQuotaSnapshot(quotaBefore);
+
+  const { counts: repoPendingCounts, appliedIssueIds } = quotaBefore.ok
+    ? buildPendingRepoCounts(quotaBefore)
+    : { counts: new Map(), appliedIssueIds: new Set() };
+
+  let repoUsed = repoPendingCounts.get(repoKey) || 0;
+  let globalRemaining = quotaBefore.ok ? Number(quotaBefore.remaining ?? 0) : null;
+  const globalLimit = quotaBefore.ok ? Number(quotaBefore.limit ?? 15) : 15;
+
+  const items = [];
+  let applied = 0;
+  let ready = 0;
+  let skipped = 0;
+  let failed = 0;
+  let authStopped = false;
+  const delayMs = Number(settings.bulkDelayMs) || 400;
+
+  for (const num of numbers) {
+    if (authStopped) {
+      failed++;
+      items.push({
+        issueNumber: num,
+        status: "failed",
+        reason: "Stopped due to authorization error.",
+      });
+      continue;
+    }
+
+    const issue = await lookupIssueByNumber(pid, repo.repoId, num, {
+      includeBacklog: false,
+    });
+
+    if (!issue) {
+      skipped++;
+      items.push({
+        issueNumber: num,
+        status: "not_found",
+        reason: "Not found in this Wave for this repo.",
+      });
+      continue;
+    }
+
+    const baseItem = {
+      issueNumber: num,
+      issueId: issue.id,
+      title: issue.title || `Issue #${num}`,
+      points: issue.points ?? S.complexityToPoints(issue.complexity),
+      complexity: issue.complexity || null,
+      pendingApplicationsCount: Number(issue.pendingApplicationsCount || 0),
+    };
+
+    if (appliedIssueIds.has(issue.id)) {
+      skipped++;
+      items.push({
+        ...baseItem,
+        status: "already_applied",
+        reason: "Already in your active applications.",
+      });
+      continue;
+    }
+
+    if (issue.state !== "open") {
+      skipped++;
+      items.push({
+        ...baseItem,
+        status: "closed",
+        reason: `Issue is ${issue.state}.`,
+      });
+      continue;
+    }
+
+    if (issue.assignedApplicant) {
+      skipped++;
+      const assignee = issue.assignedApplicant.gitHubUsername || "another contributor";
+      items.push({
+        ...baseItem,
+        status: "already_assigned",
+        reason: `Already assigned to @${assignee}.`,
+      });
+      continue;
+    }
+
+    if (issue.prLink || issue.hasPr) {
+      skipped++;
+      items.push({
+        ...baseItem,
+        status: "has_pr",
+        reason: "Already has a linked PR.",
+      });
+      continue;
+    }
+
+    if (repoUsed >= maxPerRepo) {
+      skipped++;
+      items.push({
+        ...baseItem,
+        status: "repo_cap_reached",
+        reason: `Per-repo limit reached (${repoUsed}/${maxPerRepo}).`,
+      });
+      continue;
+    }
+
+    if (globalRemaining !== null && globalRemaining <= 0) {
+      skipped++;
+      items.push({
+        ...baseItem,
+        status: "quota_full",
+        reason: `Global application limit reached (${globalLimit}/${globalLimit}).`,
+      });
+      continue;
+    }
+
+    if (dryRun) {
+      ready++;
+      repoUsed++;
+      if (globalRemaining !== null) globalRemaining--;
+      items.push({
+        ...baseItem,
+        status: "ready",
+        reason:
+          baseItem.pendingApplicationsCount > 0
+            ? `${baseItem.pendingApplicationsCount} existing applicant(s)`
+            : "Open · 0 applicants",
+      });
+      continue;
+    }
+
+    const res = await applyToIssue(issue.id, message, pid);
+    if (res.ok) {
+      applied++;
+      repoUsed++;
+      appliedIssueIds.add(issue.id);
+      if (globalRemaining !== null) globalRemaining--;
+      await S.markAutoApplied(issue.id);
+      await S.pushHistory({
+        issueId: issue.id,
+        issueNumber: num,
+        programId: pid,
+        message,
+        source: "targeted",
+        ok: true,
+        status: res.status,
+        title: baseItem.title,
+        repo: repo.fullName,
+        points: baseItem.points,
+      });
+      await S.pushAutoLog({
+        kind: "applied",
+        issueId: issue.id,
+        title: `#${num} ${baseItem.title}`,
+        repo: repo.fullName,
+        status: res.status,
+        manual: true,
+      });
+      items.push({
+        ...baseItem,
+        status: "applied",
+        reason: "",
+      });
+    } else if (res.status === 409) {
+      skipped++;
+      appliedIssueIds.add(issue.id);
+      items.push({
+        ...baseItem,
+        status: "already_applied",
+        reason: "You already applied to this issue.",
+      });
+    } else {
+      failed++;
+      if (res.status === 401 || res.status === 403) authStopped = true;
+      await S.pushHistory({
+        issueId: issue.id,
+        issueNumber: num,
+        programId: pid,
+        message,
+        source: "targeted",
+        ok: false,
+        status: res.status,
+        error: res.error,
+        title: baseItem.title,
+        repo: repo.fullName,
+      });
+      items.push({
+        ...baseItem,
+        status: "failed",
+        reason: res.error || `HTTP ${res.status}`,
+      });
+    }
+
+    if (delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+
+  let quotaAfter = quotaBefore.ok
+    ? {
+        used: quotaBefore.used,
+        limit: quotaBefore.limit,
+        remaining: quotaBefore.remaining,
+      }
+    : null;
+
+  if (!dryRun && applied > 0) {
+    const refreshed = await getQuotaDetails(pid);
+    if (refreshed.ok) {
+      await saveQuotaSnapshot(refreshed);
+      quotaAfter = {
+        used: refreshed.used,
+        limit: refreshed.limit,
+        remaining: refreshed.remaining,
+      };
+    }
+  }
+
+  const report = {
+    ok: true,
+    dryRun,
+    programId: pid,
+    repoInput: String(repoInput || ""),
+    repo,
+    maxPerRepo,
+    repoPendingAfter: repoUsed,
+    summary: {
+      total: numbers.length,
+      applied,
+      ready,
+      skipped,
+      failed,
+    },
+    quotaBefore: quotaBefore.ok
+      ? {
+          used: quotaBefore.used,
+          limit: quotaBefore.limit,
+          remaining: quotaBefore.remaining,
+        }
+      : null,
+    quotaAfter,
+    items,
+    completedAt: Date.now(),
+  };
+
+  if (!dryRun) {
+    await S.setLastTargetedReport(report);
+  }
+  return report;
+}
+
+// ---- auto-apply scanner (fixed Favorites repoId queries + per-repo cap) ----
 function qualifies(issue) {
   return (
     issue.state === "open" &&
     !issue.prLink &&
+    !issue.hasPr &&
     Number(issue.pendingApplicationsCount || 0) === 0 &&
     !issue.assignedApplicant
   );
@@ -217,6 +735,10 @@ async function runScan(manual = false) {
   const auto = await S.getAutoSettings();
   const settings = await S.getSettings();
   const message = (settings.message || "").trim();
+  const maxPerRepo = Math.max(
+    1,
+    Math.min(20, Number(auto.maxPerRepo) || Number(settings.maxPerRepo) || 4),
+  );
 
   try {
     const programId = await ensureProgramId();
@@ -238,44 +760,98 @@ async function runScan(manual = false) {
         text: `Skipped scan: application limit reached (${quota.used}/${quota.limit}). Waiting for a slot to free.`,
         manual,
       });
-      return { ok: true, applied: 0, failed: 0, skipped: 0, limited: true, remaining: 0 };
+      return {
+        ok: true,
+        applied: 0,
+        failed: 0,
+        skipped: 0,
+        limited: true,
+        remaining: 0,
+      };
     }
 
-    if (!message) {
+    if (message.length < 10) {
       await S.pushAutoLog({
         kind: "error",
-        text: "Auto-apply paused: no application message set.",
+        text: "Auto-apply paused: application message must be at least 10 characters.",
       });
-      throw new Error("No application message set");
+      throw new Error("Application message must be at least 10 characters");
     }
 
-    const path =
-      `/issues?limit=100&waveProgramId=${encodeURIComponent(programId)}` +
-      `&state=open&hasApplications=false&applicantAssigned=false&hasPr=false` +
-      `&sortBy=createdAt`;
-    const list = await apiGet(path);
-    if (!list.ok) throw new Error(list.error || `HTTP ${list.status}`);
-
-    const issues = Array.isArray(list.data?.data) ? list.data.data : [];
+    const { counts: repoPendingCounts, appliedIssueIds } =
+      buildPendingRepoCounts(quota);
     const already = new Set([
+      ...appliedIssueIds,
       ...(await S.getAutoApplied()),
       ...(await S.getHistory()).map((h) => h.issueId).filter(Boolean),
     ]);
-    const favIds =
-      auto.scope === "favorites"
-        ? new Set((auto.favorites || []).map((f) => f.repoId).filter(Boolean))
-        : null;
 
+    // Fetch candidates: query each favorite repo directly by repoId when scope === "favorites"
+    let issues = [];
+    if (auto.scope === "favorites") {
+      const favs = (auto.favorites || []).filter((f) => f && f.repoId);
+      if (!favs.length) {
+        await S.pushAutoLog({
+          kind: "summary",
+          text: "Favorites scope selected, but no favorite repos are configured.",
+          manual,
+        });
+        return {
+          ok: true,
+          applied: 0,
+          failed: 0,
+          skipped: 0,
+          remaining,
+        };
+      }
+      for (const fav of favs) {
+        const favKey = (fav.fullName || "").toLowerCase();
+        if (favKey && (repoPendingCounts.get(favKey) || 0) >= maxPerRepo) {
+          continue;
+        }
+        const path =
+          `/issues?limit=50&waveProgramId=${encodeURIComponent(programId)}` +
+          `&repoId=${encodeURIComponent(fav.repoId)}` +
+          `&state=open&hasApplications=false&applicantAssigned=false&hasPr=false` +
+          `&sortBy=createdAt`;
+        const list = await apiGet(path);
+        if (list.ok && Array.isArray(list.data?.data)) {
+          issues.push(...list.data.data);
+        }
+      }
+    } else {
+      const path =
+        `/issues?limit=100&waveProgramId=${encodeURIComponent(programId)}` +
+        `&state=open&hasApplications=false&applicantAssigned=false&hasPr=false` +
+        `&sortBy=createdAt`;
+      const list = await apiGet(path);
+      if (!list.ok) throw new Error(list.error || `HTTP ${list.status}`);
+      issues = Array.isArray(list.data?.data) ? list.data.data : [];
+    }
+
+    const seenIds = new Set();
     const candidates = issues.filter((issue) => {
+      if (!issue?.id || seenIds.has(issue.id)) return false;
+      seenIds.add(issue.id);
       if (!qualifies(issue)) return false;
       if (already.has(issue.id)) return false;
-      if (favIds && !favIds.has(issue.repo?.id)) return false;
       return true;
     });
 
     const perScan = Math.max(1, Math.min(200, Number(auto.maxPerScan) || 20));
     const limit = Math.min(perScan, remaining);
-    const targets = candidates.slice(0, limit);
+
+    // Enforce per-repo cap while selecting targets
+    const plannedRepoCounts = new Map(repoPendingCounts);
+    const targets = [];
+    for (const issue of candidates) {
+      if (targets.length >= limit) break;
+      const rk = (issue.repo?.gitHubRepoFullName || "").toLowerCase();
+      const usedInRepo = plannedRepoCounts.get(rk) || 0;
+      if (rk && usedInRepo >= maxPerRepo) continue;
+      targets.push(issue);
+      if (rk) plannedRepoCounts.set(rk, usedInRepo + 1);
+    }
     skipped = candidates.length - targets.length;
 
     for (const issue of targets) {
@@ -284,7 +860,7 @@ async function runScan(manual = false) {
       const common = {
         kind: res.ok ? "applied" : "error",
         issueId: issue.id,
-        title: issue.title,
+        title: `#${issue.gitHubIssueNumber ?? "?"} ${issue.title}`,
         repo: repoName,
         status: res.status,
         error: res.ok ? null : res.error,
@@ -296,6 +872,7 @@ async function runScan(manual = false) {
         await S.markAutoApplied(issue.id);
         await S.pushHistory({
           issueId: issue.id,
+          issueNumber: issue.gitHubIssueNumber,
           programId,
           message,
           source: "auto",
@@ -309,6 +886,7 @@ async function runScan(manual = false) {
         if (res.status === 401 || res.status === 403) authError = true;
         await S.pushHistory({
           issueId: issue.id,
+          issueNumber: issue.gitHubIssueNumber,
           programId,
           message,
           source: "auto",
@@ -370,6 +948,363 @@ async function runScan(manual = false) {
   }
 }
 
+// ---- maintainer APIs (Overview, Applicant Triage, Bulk Add to Wave) --------
+async function getMaintainerRepos(programId) {
+  let pid;
+  try {
+    pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  } catch (err) {
+    return { ok: false, error: err?.message || "Wave program not found" };
+  }
+
+  const res = await apiGet(`/wave-program-repos?status=approved&limit=50`);
+  if (!res.ok) return res;
+  const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+  const mapped = rows
+    .filter((r) => !pid || !r.waveProgramId || r.waveProgramId === pid)
+    .map(mapRepoRecord);
+  return { ok: true, programId: pid, repos: mapped };
+}
+
+async function getMaintainerRepoIssues(programId, repoId, mode = "pending") {
+  if (!repoId) return { ok: false, error: "Select a repository first." };
+  let pid;
+  try {
+    pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  } catch (err) {
+    return { ok: false, error: err?.message || "Wave program not found" };
+  }
+
+  let path;
+  if (mode === "backlog") {
+    path = `/issues?limit=50&repoId=${encodeURIComponent(
+      repoId,
+    )}&state=open&isInWaveProgram=false&sortBy=createdAt`;
+  } else if (mode === "open") {
+    path = `/issues?limit=50&repoId=${encodeURIComponent(
+      repoId,
+    )}&waveProgramId=${encodeURIComponent(pid)}&state=open&sortBy=updatedAt`;
+  } else {
+    // pending review: open Wave issues with applications and not yet assigned
+    path = `/issues?limit=50&repoId=${encodeURIComponent(
+      repoId,
+    )}&waveProgramId=${encodeURIComponent(
+      pid,
+    )}&state=open&hasApplications=true&applicantAssigned=false&sortBy=updatedAt`;
+  }
+
+  const res = await apiGet(path);
+  if (!res.ok) return res;
+  const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+  const issues = rows.map((i) => ({
+    id: i.id,
+    gitHubIssueNumber: i.gitHubIssueNumber,
+    title: i.title,
+    state: i.state,
+    complexity: i.complexity || null,
+    points: i.points ?? (i.complexity ? S.complexityToPoints(i.complexity) : null),
+    pendingApplicationsCount: Number(i.pendingApplicationsCount || 0),
+    assignedApplicant: i.assignedApplicant
+      ? {
+          id: i.assignedApplicant.id,
+          gitHubUsername: i.assignedApplicant.gitHubUsername,
+          gitHubAvatarUrl: i.assignedApplicant.gitHubAvatarUrl,
+          dueDate: i.assignedApplicant.dueDate || null,
+        }
+      : null,
+    prLink: i.prLink || null,
+    waveProgramId: i.waveProgramId || null,
+    labels: Array.isArray(i.labels) ? i.labels.slice(0, 4).map((l) => l.name) : [],
+    repoFullName: i.repo?.gitHubRepoFullName || "",
+  }));
+
+  return {
+    ok: true,
+    mode,
+    issues,
+    total: res.data?.pagination?.total ?? issues.length,
+  };
+}
+
+async function fetchUserCodeMetrics(userId) {
+  if (!userId) return null;
+  const cached = metricsCache.get(userId);
+  if (cached && Date.now() - cached.at < METRICS_TTL_MS) {
+    return cached.metrics;
+  }
+  const res = await apiGet(`/users/${encodeURIComponent(userId)}/code-metrics`);
+  if (!res.ok || !res.data?.metrics) return null;
+  const m = res.data.metrics;
+  const compact = {
+    ossScoreBin: m.oss_composite?.bin || null,
+    mergedPrsValue: m.total_merged_prs?.value ?? null,
+    mergedPrsBin: m.total_merged_prs?.bin || null,
+    mergeRateValue:
+      typeof m.pr_merge_rate?.value === "number"
+        ? Math.round(m.pr_merge_rate.value * 100)
+        : null,
+    mergeRateBin: m.pr_merge_rate?.bin || null,
+  };
+  metricsCache.set(userId, { at: Date.now(), metrics: compact });
+  if (metricsCache.size > 200) {
+    const oldest = metricsCache.keys().next().value;
+    if (oldest) metricsCache.delete(oldest);
+  }
+  return compact;
+}
+
+async function getIssueApplicants(programId, issueId) {
+  if (!issueId) return { ok: false, error: "Missing issueId" };
+  let pid;
+  try {
+    pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  } catch (err) {
+    return { ok: false, error: err?.message || "Wave program not found" };
+  }
+
+  const res = await apiGet(
+    `/wave-programs/${pid}/issues/${encodeURIComponent(
+      issueId,
+    )}/applications?limit=50&sortBy=createdAt&sortOrder=asc`,
+  );
+  if (!res.ok) return res;
+
+  const rawApps = Array.isArray(res.data?.data) ? res.data.data : [];
+  // Enrich first 15 active applicants with cached OSS code-metrics
+  const enriched = await Promise.all(
+    rawApps.map(async (app, idx) => {
+      const userId = app.applicant?.id;
+      const shouldFetchMetrics =
+        idx < 15 && (app.status === "pending" || app.status === "accepted");
+      const codeMetrics = shouldFetchMetrics
+        ? await fetchUserCodeMetrics(userId)
+        : null;
+      return {
+        id: app.id,
+        status: app.status,
+        applicationText: app.applicationText || "",
+        appliedAt: app.appliedAt,
+        applicant: {
+          id: userId,
+          gitHubUsername: app.applicant?.gitHubUsername || "unknown",
+          gitHubAvatarUrl: app.applicant?.gitHubAvatarUrl || null,
+          verified: Boolean(app.applicant?.verified),
+          currentWaveAssignmentCount: app.applicant?.currentWaveAssignmentCount,
+          currentWavePointsEarned: app.applicant?.currentWavePointsEarned,
+          currentWaveIssuesResolved: app.applicant?.currentWaveIssuesResolved,
+          currentWaveSameOrgQuotaRemaining:
+            app.applicant?.currentWaveSameOrgQuotaRemaining,
+        },
+        codeMetrics,
+      };
+    }),
+  );
+
+  return { ok: true, applications: enriched };
+}
+
+async function acceptApplication(programId, issueId, applicationId) {
+  if (!issueId || !applicationId) {
+    return { ok: false, error: "Missing parameters" };
+  }
+  const pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  return apiRequest(
+    `/wave-programs/${pid}/issues/${encodeURIComponent(
+      issueId,
+    )}/applications/${encodeURIComponent(applicationId)}/accept`,
+    { method: "POST" },
+  );
+}
+
+async function rejectApplication(programId, issueId, applicationId) {
+  if (!issueId || !applicationId) {
+    return { ok: false, error: "Missing parameters" };
+  }
+  const pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  return apiRequest(
+    `/wave-programs/${pid}/issues/${encodeURIComponent(
+      issueId,
+    )}/applications/${encodeURIComponent(applicationId)}/reject`,
+    { method: "POST", body: JSON.stringify({}) },
+  );
+}
+
+async function unassignApplication(programId, issueId, applicationId) {
+  if (!issueId || !applicationId) {
+    return { ok: false, error: "Missing parameters" };
+  }
+  const pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  return apiRequest(
+    `/wave-programs/${pid}/issues/${encodeURIComponent(
+      issueId,
+    )}/applications/${encodeURIComponent(applicationId)}/unassign`,
+    { method: "POST" },
+  );
+}
+
+async function updateIssueComplexity(programId, issueId, complexity) {
+  if (!issueId || !["small", "medium", "large"].includes(complexity)) {
+    return { ok: false, error: "Invalid issueId or complexity." };
+  }
+  const pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  return apiRequest(
+    `/wave-programs/${pid}/issues/${encodeURIComponent(issueId)}/complexity`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ complexity }),
+    },
+  );
+}
+
+async function removeIssueFromWave(programId, issueId) {
+  if (!issueId) return { ok: false, error: "Missing issueId" };
+  const pid = (await normalizeProgramId(programId)) || (await ensureProgramId());
+  return apiRequest(
+    `/wave-programs/${pid}/issues/${encodeURIComponent(issueId)}`,
+    { method: "DELETE" },
+  );
+}
+
+async function addIssuesToWave(payload = {}) {
+  const {
+    programId: rawProgramId,
+    repoId,
+    issues: directIssues = [], // [{ id, gitHubIssueNumber, title }]
+    issueNumbers: rawNumbers = [],
+    complexity = "medium",
+  } = payload;
+
+  if (!["small", "medium", "large"].includes(complexity)) {
+    return { ok: false, error: "Complexity must be small, medium, or large." };
+  }
+
+  let pid;
+  try {
+    pid = (await normalizeProgramId(rawProgramId)) || (await ensureProgramId());
+  } catch (err) {
+    return { ok: false, error: err?.message || "Wave program not found" };
+  }
+
+  const settings = await S.getSettings();
+  const delayMs = Number(settings.bulkDelayMs) || 350;
+
+  const queue = [];
+  const seenIds = new Set();
+  const results = [];
+  let added = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (const item of Array.isArray(directIssues) ? directIssues : []) {
+    if (!item?.id || seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    queue.push({
+      id: item.id,
+      issueNumber: item.gitHubIssueNumber ?? item.issueNumber ?? null,
+      title: item.title || "",
+    });
+  }
+
+  const parsedNumbers = Array.isArray(rawNumbers)
+    ? rawNumbers.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+    : S.parseIssueNumbers(rawNumbers);
+
+  if (parsedNumbers.length && !repoId) {
+    return { ok: false, error: "Select a repository before adding issue numbers." };
+  }
+
+  for (const num of parsedNumbers) {
+    const found = await lookupIssueByNumber(pid, repoId, num, {
+      includeBacklog: true,
+    });
+    if (!found) {
+      skipped++;
+      results.push({
+        issueNumber: num,
+        status: "not_found",
+        reason: "Issue not found in Drips for this repo (make sure GitHub synced it).",
+      });
+      continue;
+    }
+    if (found.waveProgramId === pid) {
+      skipped++;
+      results.push({
+        issueNumber: num,
+        issueId: found.id,
+        title: found.title,
+        status: "already_in_wave",
+        reason: "Already added to this Wave.",
+      });
+      continue;
+    }
+    if (found.state !== "open") {
+      skipped++;
+      results.push({
+        issueNumber: num,
+        issueId: found.id,
+        title: found.title,
+        status: "closed",
+        reason: `Issue is ${found.state}.`,
+      });
+      continue;
+    }
+    if (!seenIds.has(found.id)) {
+      seenIds.add(found.id);
+      queue.push({
+        id: found.id,
+        issueNumber: found.gitHubIssueNumber ?? num,
+        title: found.title || "",
+      });
+    }
+  }
+
+  for (const item of queue) {
+    const res = await apiRequest(`/wave-programs/${pid}/issues`, {
+      method: "POST",
+      body: JSON.stringify({ issueId: item.id, complexity }),
+    });
+    if (res.ok) {
+      added++;
+      results.push({
+        issueNumber: item.issueNumber,
+        issueId: item.id,
+        title: item.title,
+        complexity,
+        points: S.complexityToPoints(complexity),
+        status: "added",
+        reason: "",
+      });
+    } else if (res.status === 409) {
+      skipped++;
+      results.push({
+        issueNumber: item.issueNumber,
+        issueId: item.id,
+        title: item.title,
+        status: "already_in_wave",
+        reason: "Already in this Wave.",
+      });
+    } else {
+      failed++;
+      results.push({
+        issueNumber: item.issueNumber,
+        issueId: item.id,
+        title: item.title,
+        status: "failed",
+        reason: res.error || `HTTP ${res.status}`,
+      });
+      if (res.status === 401 || res.status === 403) break;
+    }
+    if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+  }
+
+  return {
+    ok: true,
+    complexity,
+    summary: { added, skipped, failed, total: results.length },
+    items: results,
+  };
+}
+
 // ---- quota watcher ---------------------------------------------------------
 async function refreshQuotaWatch() {
   try {
@@ -383,9 +1318,15 @@ async function refreshQuotaWatch() {
 
     const previousRemaining = previous ? Number(previous.remaining ?? 0) : null;
     const remainingNow = Number(details.remaining ?? 0);
-    const wasAtLimit = (auto.lastError || "").includes("Application limit reached");
+    const wasAtLimit = (auto.lastError || "").includes(
+      "Application limit reached",
+    );
 
-    if (previousRemaining !== null && previousRemaining <= 0 && remainingNow > 0) {
+    if (
+      previousRemaining !== null &&
+      previousRemaining <= 0 &&
+      remainingNow > 0
+    ) {
       await S.pushAutoLog({
         kind: "summary",
         text: `Slot freed (${details.used}/${details.limit}). Resuming auto-apply.`,
@@ -399,8 +1340,8 @@ async function refreshQuotaWatch() {
         lastError: `Application limit reached (${details.limit}/${details.limit}). Waiting for a slot to free.`,
       });
     }
-  } catch (err) {
-    // The next watch tick will retry.
+  } catch (_) {
+    // Next watch tick will retry.
   }
 }
 
@@ -413,6 +1354,12 @@ async function scheduleAlarm() {
   const period = Math.max(1, Number(auto.intervalMinutes) || 5);
   chrome.alarms.create(ALARM, { periodInMinutes: period });
   chrome.alarms.create(ALARM_QUOTA, { periodInMinutes: 1 });
+}
+
+if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+  chrome.sidePanel
+    .setPanelBehavior({ openPanelOnActionClick: false })
+    .catch(() => {});
 }
 
 chrome.runtime.onInstalled.addListener(scheduleAlarm);
@@ -430,18 +1377,15 @@ chrome.storage.onChanged.addListener((changes, area) => {
     old.enabled !== next.enabled ||
     old.intervalMinutes !== next.intervalMinutes
   ) {
-if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
-  chrome.sidePanel
-    .setPanelBehavior({ openPanelOnActionClick: false })
-    .catch(() => {});
-}
-
-scheduleAlarm();
+    scheduleAlarm();
   }
 });
 
 // ---- message API -----------------------------------------------------------
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+    return false;
+  }
   if (!msg || !msg.type) return false;
 
   switch (msg.type) {
@@ -456,6 +1400,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return true;
     case "SEARCH_REPOS":
       searchRepos(msg.programId, msg.query).then(sendResponse);
+      return true;
+    case "RESOLVE_REPO":
+      resolveRepo(msg.programId, msg.repoInput).then(sendResponse);
+      return true;
+    case "TARGETED_APPLY":
+      applyTargetedIssues(msg).then(sendResponse);
       return true;
     case "SCAN_NOW":
       runScan(true).then(sendResponse);
@@ -472,14 +1422,52 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       getQuotaDetails(msg.programId).then(sendResponse);
       return true;
     case "WITHDRAW":
-      withdrawApplication(msg.programId, msg.issueId, msg.applicationId)
-        .then(async (r) => {
+      withdrawApplication(msg.programId, msg.issueId, msg.applicationId).then(
+        async (r) => {
           if (r.ok) {
             const auto = await S.getAutoSettings();
             if (auto.enabled) await runScan(false);
           }
           sendResponse(r);
-        });
+        },
+      );
+      return true;
+    case "MAINTAINER_REPOS":
+      getMaintainerRepos(msg.programId).then(sendResponse);
+      return true;
+    case "MAINTAINER_ISSUES":
+      getMaintainerRepoIssues(msg.programId, msg.repoId, msg.mode).then(
+        sendResponse,
+      );
+      return true;
+    case "ISSUE_APPLICANTS":
+      getIssueApplicants(msg.programId, msg.issueId).then(sendResponse);
+      return true;
+    case "ACCEPT_APPLICATION":
+      acceptApplication(msg.programId, msg.issueId, msg.applicationId).then(
+        sendResponse,
+      );
+      return true;
+    case "REJECT_APPLICATION":
+      rejectApplication(msg.programId, msg.issueId, msg.applicationId).then(
+        sendResponse,
+      );
+      return true;
+    case "UNASSIGN_APPLICATION":
+      unassignApplication(msg.programId, msg.issueId, msg.applicationId).then(
+        sendResponse,
+      );
+      return true;
+    case "ADD_ISSUES_TO_WAVE":
+      addIssuesToWave(msg).then(sendResponse);
+      return true;
+    case "UPDATE_COMPLEXITY":
+      updateIssueComplexity(msg.programId, msg.issueId, msg.complexity).then(
+        sendResponse,
+      );
+      return true;
+    case "REMOVE_ISSUE_FROM_WAVE":
+      removeIssueFromWave(msg.programId, msg.issueId).then(sendResponse);
       return true;
     case "OPEN_SIDEBAR":
       if (chrome.sidePanel && chrome.sidePanel.open) {

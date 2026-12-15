@@ -1,0 +1,663 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const S = require(path.join(ROOT, "src/lib.js"));
+
+let passed = 0;
+const queue = [];
+function test(name, fn) {
+  queue.push({ name, fn });
+}
+
+test("manifest.json is valid MV3 and all referenced files exist", () => {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"),
+  );
+  assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.version, "2.0.0");
+  assert.ok(fs.existsSync(path.join(ROOT, manifest.background.service_worker)));
+  assert.ok(fs.existsSync(path.join(ROOT, manifest.side_panel.default_path)));
+  assert.ok(fs.existsSync(path.join(ROOT, manifest.action.default_popup)));
+  assert.ok(fs.existsSync(path.join(ROOT, manifest.options_ui.page)));
+  for (const cs of manifest.content_scripts) {
+    for (const f of [...(cs.js || []), ...(cs.css || [])]) {
+      assert.ok(fs.existsSync(path.join(ROOT, f)), `Missing file: ${f}`);
+    }
+  }
+});
+
+test("parseWaveContext handles contributors, maintainers, and program slugs accurately", () => {
+  const contribDetail = S.parseWaveContext(
+    "https://www.drips.network/wave/contributors/issues/3943f134-c24f-42f8-be55-d01748bb3f58?",
+  );
+  assert.equal(contribDetail.viewRole, "contributors");
+  assert.equal(contribDetail.programSlug, null);
+  assert.equal(contribDetail.isIssueDetail, true);
+  assert.equal(contribDetail.issueId, "3943f134-c24f-42f8-be55-d01748bb3f58");
+
+  const mntList = S.parseWaveContext(
+    "https://www.drips.network/wave/maintainers/issues",
+  );
+  assert.equal(mntList.viewRole, "maintainers");
+  assert.equal(mntList.programSlug, null);
+  assert.equal(mntList.isIssueDetail, false);
+
+  const progDetail = S.parseWaveContext(
+    "https://www.drips.network/wave/stellar/issues/3943f134-c24f-42f8-be55-d01748bb3f58",
+  );
+  assert.equal(progDetail.programSlug, "stellar");
+  assert.equal(progDetail.isIssueDetail, true);
+});
+
+test("parseRepoInput, extractRepoFromText, and parseIssueNumbers handle all user formats", () => {
+  assert.equal(
+    S.parseRepoInput("https://github.com/Invoice-Liquidity-Network/ILN-Smart-Contract")
+      .fullName,
+    "invoice-liquidity-network/iln-smart-contract",
+  );
+  assert.equal(
+    S.parseRepoInput("Invoice-Liquidity-Network/ILN-Smart-Contract").name,
+    "iln-smart-contract",
+  );
+  assert.equal(
+    S.parseRepoInput("https://github.com/owner/repo/issues/200").fullName,
+    "owner/repo",
+  );
+  assert.equal(
+    S.extractRepoFromText("check https://github.com/acme/demo/issues/42 and #43")
+      .displayFullName,
+    "acme/demo",
+  );
+
+  assert.deepEqual(S.parseIssueNumbers("200, 300, 400"), [200, 300, 400]);
+  assert.deepEqual(S.parseIssueNumbers("#1254 #1255, #1254"), [1254, 1255]);
+  assert.deepEqual(S.parseIssueNumbers("1254-1257, 1260"), [1254, 1255, 1256, 1257, 1260]);
+  assert.deepEqual(
+    S.parseIssueNumbers(
+      "https://github.com/a/b/issues/10\nhttps://github.com/a/b/issues/20 #30",
+    ),
+    [10, 20, 30],
+  );
+  // Range span safety cap prevents huge expansions
+  assert.equal(S.parseIssueNumbers("1-99999").length, 50);
+});
+
+test("complexity helpers and formatApplyReportText produce crisp copyable reports", () => {
+  assert.equal(S.complexityToPoints("small"), 100);
+  assert.equal(S.complexityToPoints("medium"), 150);
+  assert.equal(S.complexityToPoints("large"), 200);
+  assert.equal(S.complexityLabel("large"), "High");
+
+  const txt = S.formatApplyReportText({
+    dryRun: false,
+    repo: { fullName: "Invoice-Liquidity-Network/ILN-Smart-Contract" },
+    summary: { applied: 2, skipped: 1, failed: 0 },
+    quotaAfter: { used: 6, limit: 15, remaining: 9 },
+    items: [
+      {
+        issueNumber: 200,
+        issueId: "11111111-1111-1111-1111-111111111111",
+        title: "Add fixture",
+        points: 200,
+        status: "applied",
+      },
+      {
+        issueNumber: 300,
+        issueId: "22222222-2222-2222-2222-222222222222",
+        title: "Old issue",
+        status: "already_assigned",
+        reason: "Already assigned to @alice.",
+      },
+    ],
+  });
+  assert.ok(txt.includes("Invoice-Liquidity-Network/ILN-Smart-Contract"));
+  assert.ok(txt.includes("[APPLIED] #200 — Add fixture [200 pts]"));
+  assert.ok(txt.includes("https://www.drips.network/wave/contributors/issues/11111111-1111-1111-1111-111111111111"));
+  assert.ok(txt.includes("[ASSIGNED] #300 — Old issue (Already assigned to @alice.)"));
+});
+
+test("ui.js avoids unsafe innerHTML sinks and wires Contributor + Maintainer views", () => {
+  const uiJs = fs.readFileSync(path.join(ROOT, "src/ui.js"), "utf8");
+  assert.ok(!uiJs.includes(".innerHTML"), "Expected zero innerHTML usage in src/ui.js for XSS safety");
+  const spHtml = fs.readFileSync(path.join(ROOT, "src/sidepanel.html"), "utf8");
+  assert.ok(spHtml.includes('id="tabContributor"') && spHtml.includes('id="tabMaintainer"'));
+  assert.ok(spHtml.includes('id="targetRepo"') && spHtml.includes('id="targetIssues"'));
+  assert.ok(spHtml.includes('id="reportCard"') && spHtml.includes('id="copyReportBtn"'));
+  assert.ok(spHtml.includes('id="mntRepoSelect"') && spHtml.includes('id="mntBulkCard"'));
+});
+
+function bootMockWorker(fetchHandler) {
+  const syncStore = {
+    message: "Hello maintainer, I can implement this cleanly.",
+    bulkDelayMs: 0,
+    maxPerRepo: 4,
+    autoApply: {
+      ...S.AUTO_DEFAULTS,
+      favorites: [
+        {
+          repoId: "repo-fav-1",
+          fullName: "Invoice-Liquidity-Network/ILN-Smart-Contract",
+          name: "ILN-Smart-Contract",
+        },
+      ],
+    },
+  };
+  const localStore = { history: [], autoLog: [], autoApplied: [] };
+  let messageListener = null;
+
+  const chromeMock = {
+    runtime: {
+      id: "ext-test-id",
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onMessage: {
+        addListener: (fn) => {
+          messageListener = fn;
+        },
+      },
+    },
+    alarms: {
+      clear: async () => true,
+      create: () => {},
+      onAlarm: { addListener: () => {} },
+    },
+    sidePanel: {
+      setPanelBehavior: async () => {},
+    },
+    storage: {
+      onChanged: { addListener: () => {} },
+      sync: {
+        get: (defaults, cb) => cb({ ...defaults, ...syncStore }),
+        set: (partial, cb) => {
+          Object.assign(syncStore, partial);
+          cb && cb();
+        },
+      },
+      local: {
+        get: (defaults, cb) => {
+          const out = {};
+          for (const k of Object.keys(defaults)) {
+            out[k] = k in localStore ? localStore[k] : defaults[k];
+          }
+          cb(out);
+        },
+        set: (partial, cb) => {
+          Object.assign(localStore, partial);
+          cb && cb();
+        },
+      },
+    },
+  };
+
+  const ctx = vm.createContext({
+    chrome: chromeMock,
+    URL,
+    URLSearchParams,
+    Date,
+    Set,
+    Map,
+    Array,
+    RegExp,
+    String,
+    Number,
+    Boolean,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    encodeURIComponent,
+    fetch: fetchHandler,
+    importScripts: () => {},
+  });
+  ctx.self = ctx;
+  ctx.globalThis = ctx;
+  ctx.DripsShared = null;
+
+  const libSrc = fs.readFileSync(path.join(ROOT, "src/lib.js"), "utf8");
+  const bgSrc = fs.readFileSync(path.join(ROOT, "src/background.js"), "utf8");
+  vm.runInContext(libSrc, ctx);
+  vm.runInContext(bgSrc, ctx);
+
+  function send(msg) {
+    return new Promise((resolve) => {
+      messageListener(msg, { id: "ext-test-id" }, resolve);
+    });
+  }
+  return { send, syncStore, localStore };
+}
+
+function jsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => (body === null ? "" : JSON.stringify(body)),
+  };
+}
+
+test("background TARGETED_APPLY enforces 4-per-repo cap, resolves issue #s, retries 401 refresh, and returns report", async () => {
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+  const repoId = "5f018475-406b-4bb6-a3d7-6e7514868a22";
+  const appliedPosts = [];
+  let refreshedOnce = false;
+
+  const issuesDb = {
+    200: {
+      id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa200",
+      gitHubIssueNumber: 200,
+      title: "Add V2 migration fixture",
+      state: "open",
+      points: 200,
+      complexity: "large",
+      pendingApplicationsCount: 0,
+      assignedApplicant: null,
+      prLink: null,
+    },
+    201: {
+      id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa201",
+      gitHubIssueNumber: 201,
+      title: "Harden storage checks",
+      state: "open",
+      points: 150,
+      complexity: "medium",
+      pendingApplicationsCount: 1,
+      assignedApplicant: null,
+      prLink: null,
+    },
+    202: {
+      id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa202",
+      gitHubIssueNumber: 202,
+      title: "Third open issue hits 4/4 repo cap",
+      state: "open",
+      points: 200,
+      complexity: "large",
+      pendingApplicationsCount: 0,
+      assignedApplicant: null,
+      prLink: null,
+    },
+    203: {
+      id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa203",
+      gitHubIssueNumber: 203,
+      title: "Already assigned issue",
+      state: "open",
+      points: 100,
+      complexity: "small",
+      pendingApplicationsCount: 0,
+      assignedApplicant: { gitHubUsername: "bob" },
+      prLink: null,
+    },
+  };
+
+  let failFirstQuotaWith401 = true;
+
+  const { send, localStore } = bootMockWorker(async (url, opts = {}) => {
+    const u = new URL(url);
+    const p = u.pathname;
+    if (p === "/api/auth/token/refresh" && opts.method === "POST") {
+      refreshedOnce = true;
+      return jsonResponse({ accessToken: "fresh-token" }, 200);
+    }
+    if (p === `/api/wave-programs/${pid}/repos/applications`) {
+      return jsonResponse({
+        data: [
+          {
+            id: "wpr-1",
+            waveProgramId: pid,
+            status: "approved",
+            issueCount: 18,
+            pointsUsed: 1800,
+            pointsBudget: 25000,
+            pointsRemaining: 23200,
+            repo: {
+              id: repoId,
+              gitHubRepoName: "ILN-Smart-Contract",
+              gitHubRepoFullName: "Invoice-Liquidity-Network/ILN-Smart-Contract",
+              gitHubRepoUrl: "https://github.com/Invoice-Liquidity-Network/ILN-Smart-Contract",
+            },
+          },
+        ],
+      });
+    }
+    if (p === `/api/wave-programs/${pid}/quotas/applications/details`) {
+      if (failFirstQuotaWith401) {
+        failFirstQuotaWith401 = false;
+        return jsonResponse({ error: "Expired" }, 401);
+      }
+      // User already has 2 pending applications on ILN-Smart-Contract -> only 2 more fit under cap=4!
+      const apps = [
+        {
+          id: "app-old-1",
+          status: "pending",
+          countsTowardQuota: true,
+          issue: {
+            id: "old-issue-1",
+            gitHubIssueNumber: 101,
+            title: "Existing 1",
+            repo: { gitHubRepoFullName: "Invoice-Liquidity-Network/ILN-Smart-Contract" },
+          },
+        },
+        {
+          id: "app-old-2",
+          status: "pending",
+          countsTowardQuota: true,
+          issue: {
+            id: "old-issue-2",
+            gitHubIssueNumber: 102,
+            title: "Existing 2",
+            repo: { gitHubRepoFullName: "Invoice-Liquidity-Network/ILN-Smart-Contract" },
+          },
+        },
+      ];
+      return jsonResponse({
+        used: 2 + appliedPosts.length,
+        limit: 15,
+        remaining: 13 - appliedPosts.length,
+        applications: apps,
+      });
+    }
+    if (p === "/api/issues") {
+      const search = u.searchParams.get("search");
+      const hit = search ? issuesDb[Number(search)] : null;
+      return jsonResponse({
+        data: hit ? [hit] : [],
+        pagination: { hasNextPage: false },
+      });
+    }
+    if (p.endsWith("/applications") && opts.method === "POST") {
+      const m = p.match(/\/issues\/([^/]+)\/applications$/);
+      appliedPosts.push(m[1]);
+      return jsonResponse({ id: "new-app-" + appliedPosts.length, status: "pending" }, 201);
+    }
+    return jsonResponse({ error: "Unhandled " + p }, 404);
+  });
+
+  // 1. Dry-run preview does NOT POST applications
+  const preview = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "https://github.com/Invoice-Liquidity-Network/ILN-Smart-Contract",
+    issueNumbers: [200, 201, 202, 203, 999],
+    message: "Hello maintainer, I can implement this cleanly.",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: true,
+  });
+  assert.equal(preview.ok, true);
+  assert.equal(refreshedOnce, true, "Expected single-flight 401 token refresh");
+  assert.equal(appliedPosts.length, 0, "Dry run must never POST applications");
+  assert.equal(preview.summary.ready, 2);
+  assert.equal(preview.summary.skipped, 3);
+  assert.equal(preview.items[2].status, "repo_cap_reached");
+  assert.equal(preview.items[3].status, "already_assigned");
+  assert.equal(preview.items[4].status, "not_found");
+
+  // 2. Live apply sends exactly 2 POSTs (#200 and #201) and stops #202 at 4/4 repo cap
+  const live = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "Invoice-Liquidity-Network/ILN-Smart-Contract",
+    issueNumbers: [200, 201, 202, 203, 999],
+    message: "Hello maintainer, I can implement this cleanly.",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: false,
+  });
+  assert.equal(live.ok, true);
+  assert.equal(live.summary.applied, 2);
+  assert.equal(live.summary.skipped, 3);
+  assert.equal(live.summary.failed, 0);
+  assert.deepEqual(appliedPosts, [
+    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa200",
+    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaa201",
+  ]);
+  assert.ok(localStore.lastTargetedReport, "Expected report persisted for sidebar reopen");
+  assert.equal(localStore.lastTargetedReport.summary.applied, 2);
+});
+
+test("background Favorites auto-scanner queries favorite repos directly by repoId and respects per-repo cap", async () => {
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+  const requestedUrls = [];
+  const postedIds = [];
+
+  const { send, syncStore } = bootMockWorker(async (url, opts = {}) => {
+    requestedUrls.push(url);
+    const u = new URL(url);
+    if (u.pathname.endsWith("/quotas/applications/details")) {
+      return jsonResponse({ used: 0, limit: 15, remaining: 15, applications: [] });
+    }
+    if (u.pathname === "/api/issues") {
+      assert.equal(
+        u.searchParams.get("repoId"),
+        "repo-fav-1",
+        "Favorites scan must query favorite repo directly via repoId",
+      );
+      return jsonResponse({
+        data: [1, 2, 3, 4, 5].map((n) => ({
+          id: `bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbb0${n}`,
+          gitHubIssueNumber: n,
+          title: `Issue #${n}`,
+          state: "open",
+          pendingApplicationsCount: 0,
+          assignedApplicant: null,
+          prLink: null,
+          repo: {
+            id: "repo-fav-1",
+            gitHubRepoFullName: "Invoice-Liquidity-Network/ILN-Smart-Contract",
+          },
+        })),
+      });
+    }
+    if (u.pathname.endsWith("/applications") && opts.method === "POST") {
+      const m = u.pathname.match(/\/issues\/([^/]+)\/applications$/);
+      postedIds.push(m[1]);
+      return jsonResponse({ id: "app-" + postedIds.length }, 201);
+    }
+    return jsonResponse({}, 404);
+  });
+
+  syncStore.autoApply.scope = "favorites";
+  syncStore.autoApply.maxPerRepo = 4;
+
+  const res = await send({ type: "SCAN_NOW" });
+  assert.equal(res.ok, true);
+  assert.equal(res.applied, 4, "Should apply to at most 4 issues in one repo (per-repo cap)");
+  assert.equal(res.skipped, 1, "5th issue in same repo should be deferred by per-repo cap");
+  assert.equal(postedIds.length, 4);
+});
+
+test("background Maintainer APIs cover repos/budget, applicant metrics, assign/reject, and bulk add to Wave", async () => {
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+  const repoId = "repo-own-1";
+  const issue1 = "cccccccc-cccc-cccc-cccc-cccccccc0001";
+  const issue2 = "cccccccc-cccc-cccc-cccc-cccccccc0002";
+  const backlog1 = "dddddddd-dddd-dddd-dddd-dddddddd0010";
+  let metricsFetches = 0;
+  const waveAdds = [];
+  const actionsTaken = [];
+
+  const { send } = bootMockWorker(async (url, opts = {}) => {
+    const u = new URL(url);
+    const p = u.pathname;
+    if (p === "/api/wave-program-repos") {
+      return jsonResponse({
+        data: [
+          {
+            id: "wpr-own",
+            waveProgramId: pid,
+            status: "approved",
+            issueCount: 6,
+            pointsUsed: 1200,
+            pointsBudget: 20000,
+            pointsRemaining: 18800,
+            orgPointsRemaining: 50000,
+            repo: {
+              id: repoId,
+              gitHubRepoName: "my-stellar-app",
+              gitHubRepoFullName: "dimka90/my-stellar-app",
+            },
+          },
+        ],
+      });
+    }
+    if (p === "/api/issues") {
+      if (u.searchParams.get("search") === "10") {
+        return jsonResponse({
+          data: [
+            {
+              id: backlog1,
+              gitHubIssueNumber: 10,
+              title: "Backlog issue 10",
+              state: "open",
+              waveProgramId: null,
+            },
+          ],
+          pagination: { hasNextPage: false },
+        });
+      }
+      if (u.searchParams.get("isInWaveProgram") === "false") {
+        return jsonResponse({
+          data: [
+            {
+              id: backlog1,
+              gitHubIssueNumber: 10,
+              title: "Backlog issue 10",
+              state: "open",
+              waveProgramId: null,
+              labels: [{ name: "enhancement" }],
+            },
+          ],
+          pagination: { total: 1 },
+        });
+      }
+      return jsonResponse({
+        data: [
+          {
+            id: issue1,
+            gitHubIssueNumber: 5,
+            title: "Build dashboard",
+            state: "open",
+            complexity: "large",
+            points: 200,
+            pendingApplicationsCount: 2,
+            assignedApplicant: null,
+          },
+        ],
+        pagination: { total: 1 },
+      });
+    }
+    if (p === `/api/wave-programs/${pid}/issues/${issue1}/applications`) {
+      return jsonResponse({
+        data: [
+          {
+            id: "app-1",
+            status: "pending",
+            applicationText: "I have built Soroban contracts before.",
+            appliedAt: "2026-12-15T10:00:00Z",
+            applicant: {
+              id: "user-1",
+              gitHubUsername: "alice",
+              verified: true,
+              currentWaveIssuesResolved: 3,
+            },
+          },
+        ],
+      });
+    }
+    if (p === "/api/users/user-1/code-metrics") {
+      metricsFetches++;
+      return jsonResponse({
+        metrics: {
+          oss_composite: { bin: "Very High" },
+          total_merged_prs: { value: 42, bin: "High" },
+          pr_merge_rate: { value: 0.91, bin: "High" },
+        },
+      });
+    }
+    if (p.endsWith("/accept") || p.endsWith("/reject") || p.endsWith("/unassign")) {
+      actionsTaken.push(p.split("/").pop());
+      return jsonResponse({ ok: true });
+    }
+    if (p === `/api/wave-programs/${pid}/issues` && opts.method === "POST") {
+      const body = JSON.parse(opts.body);
+      waveAdds.push(body);
+      return jsonResponse({ id: body.issueId, complexity: body.complexity }, 201);
+    }
+    if (p.endsWith("/complexity") && opts.method === "PATCH") {
+      actionsTaken.push("complexity:" + JSON.parse(opts.body).complexity);
+      return jsonResponse({ ok: true });
+    }
+    return jsonResponse({ error: "Unhandled " + p }, 404);
+  });
+
+  // 1. Maintainer repos & budget
+  const repos = await send({ type: "MAINTAINER_REPOS", programId: pid });
+  assert.equal(repos.ok, true);
+  assert.equal(repos.repos[0].pointsRemaining, 18800);
+
+  // 2. Pending review issues + applicant triage with cached OSS metrics
+  const pending = await send({
+    type: "MAINTAINER_ISSUES",
+    programId: pid,
+    repoId,
+    mode: "pending",
+  });
+  assert.equal(pending.ok, true);
+  assert.equal(pending.issues.length, 1);
+
+  const apps1 = await send({
+    type: "ISSUE_APPLICANTS",
+    programId: pid,
+    issueId: issue1,
+  });
+  assert.equal(apps1.ok, true);
+  assert.equal(apps1.applications[0].codeMetrics.ossScoreBin, "Very High");
+  assert.equal(apps1.applications[0].codeMetrics.mergedPrsValue, 42);
+  assert.equal(apps1.applications[0].codeMetrics.mergeRateValue, 91);
+
+  // Second call uses 5-min in-memory metrics cache
+  await send({ type: "ISSUE_APPLICANTS", programId: pid, issueId: issue1 });
+  assert.equal(metricsFetches, 1, "Expected code-metrics cache hit");
+
+  // 3. Assign, Reject, Complexity update
+  assert.equal(
+    (await send({ type: "ACCEPT_APPLICATION", programId: pid, issueId: issue1, applicationId: "app-1" })).ok,
+    true,
+  );
+  assert.equal(
+    (await send({ type: "REJECT_APPLICATION", programId: pid, issueId: issue1, applicationId: "app-2" })).ok,
+    true,
+  );
+  assert.equal(
+    (await send({ type: "UPDATE_COMPLEXITY", programId: pid, issueId: issue1, complexity: "medium" })).ok,
+    true,
+  );
+  assert.deepEqual(actionsTaken, ["accept", "reject", "complexity:medium"]);
+
+  // 4. Bulk Add Issues to Wave (by direct selection + pasted issue number)
+  const addRes = await send({
+    type: "ADD_ISSUES_TO_WAVE",
+    programId: pid,
+    repoId,
+    issues: [{ id: issue2, gitHubIssueNumber: 6, title: "Second issue" }],
+    issueNumbers: [10, 999],
+    complexity: "large",
+  });
+  assert.equal(addRes.ok, true);
+  assert.equal(addRes.summary.added, 2);
+  assert.equal(addRes.summary.skipped, 1);
+  assert.equal(waveAdds.length, 2);
+  assert.equal(waveAdds[0].complexity, "large");
+});
+
+console.log("Running Drips Wave Apply test suite...\n");
+for (const { name, fn } of queue) {
+  await fn();
+  passed++;
+  console.log(`  ✓ ${name}`);
+}
+console.log(`\nAll ${passed} tests passed!`);

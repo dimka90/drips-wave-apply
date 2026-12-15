@@ -1,9 +1,50 @@
-// Shared controller for the popup and the side panel. Both pages expose the
-// same base controls; the side panel additionally shows the application quota.
+// Shared controller for the popup and the side panel.
+// Popup exposes compact current-issue apply + auto-apply controls.
+// Side panel exposes the full Contributor (Targeted Repo + Issue # Apply,
+// Live Report Card, Quota) and Maintainer (Points Budget, Applicant Triage,
+// Bulk Add to Wave) workspace.
 
 (function () {
   "use strict";
   const S = window.DripsShared;
+
+  function safeHttpUrl(raw) {
+    try {
+      const u = new URL(String(raw || ""));
+      if (u.protocol === "https:" || u.protocol === "http:") return u.toString();
+    } catch (_) {}
+    return "#";
+  }
+
+  function formatNum(n) {
+    if (n === null || n === undefined || !Number.isFinite(Number(n))) return "—";
+    return Number(n).toLocaleString();
+  }
+
+  function statusTagLabel(st) {
+    const map = {
+      applied: "Applied",
+      ready: "Ready",
+      added: "Added",
+      already_applied: "Already Applied",
+      already_in_wave: "In Wave",
+      already_assigned: "Assigned",
+      closed: "Closed",
+      has_pr: "Has PR",
+      not_found: "Not Found",
+      repo_cap_reached: "Repo Cap",
+      quota_full: "Quota Full",
+      failed: "Failed",
+    };
+    return map[st] || st;
+  }
+
+  function metricTone(bin) {
+    const b = String(bin || "").toLowerCase();
+    if (b.includes("extremely") || b.includes("very high") || b === "high") return "high";
+    if (b.includes("medium") || b.includes("moderate")) return "med";
+    return "";
+  }
 
   function init({ quota = false } = {}) {
     const $ = (id) => document.getElementById(id);
@@ -17,11 +58,33 @@
     let activeTab = null;
     let ctx = null;
     let programId = null;
+    let lastReport = null;
+
+    // Maintainer state
+    const mnt = {
+      loaded: false,
+      repos: [],
+      selectedRepoId: "",
+      mode: "pending", // "pending" | "open" | "backlog"
+      issues: [],
+      backlogIssues: [],
+      selectedBacklogIds: new Set(),
+      expandedIssueId: null,
+      applicantsByIssue: new Map(),
+    };
 
     function setStatus(text, kind) {
       if (!statusEl) return;
       statusEl.textContent = text || "";
       statusEl.className = "status " + (kind || "");
+    }
+
+    function updateMsgCharHint() {
+      const hint = $("msgCharHint");
+      if (!hint || !messageEl) return;
+      const len = messageEl.value.trim().length;
+      hint.textContent = len < 10 ? `${len}/10 min` : `${len} chars`;
+      hint.classList.toggle("warn", len < 10);
     }
 
     async function resolveProgram() {
@@ -30,49 +93,378 @@
         const r = await S.resolveProgramId(ctx.programSlug);
         if (r.ok) programId = r.programId;
       }
-      if (!programId) programId = settings.autoApply?.programId || null;
+      if (!programId) {
+        programId = settings.autoApply?.programId || null;
+      }
+      if (!programId) {
+        const r = await S.resolveProgramId("stellar");
+        if (r.ok) programId = r.programId;
+      }
       return programId;
     }
 
+    function describeError(res) {
+      const status = res && res.status;
+      const err = (res && res.error) || "Unknown error";
+      if (status === 401)
+        return "Not logged in — open drips.network/wave and sign in.";
+      if (status === 403)
+        return err || "Not authorized (403) — check your Drips account status.";
+      if (status === 409) return "You already applied to this issue.";
+      if (status === 429) return "Rate limited by Drips — retry shortly.";
+      return err;
+    }
+
+    // ---- Role Tabs (Side Panel) -------------------------------------------
+    const tabContributor = $("tabContributor");
+    const tabMaintainer = $("tabMaintainer");
+    const viewContributor = $("viewContributor");
+    const viewMaintainer = $("viewMaintainer");
+
+    function switchRoleTab(role) {
+      const isMnt = role === "maintainer";
+      if (tabContributor) {
+        tabContributor.classList.toggle("active", !isMnt);
+        tabContributor.setAttribute("aria-selected", String(!isMnt));
+      }
+      if (tabMaintainer) {
+        tabMaintainer.classList.toggle("active", isMnt);
+        tabMaintainer.setAttribute("aria-selected", String(isMnt));
+      }
+      if (viewContributor) viewContributor.classList.toggle("hidden", isMnt);
+      if (viewMaintainer) viewMaintainer.classList.toggle("hidden", !isMnt);
+      S.setLocal({ activeRoleTab: role }).catch?.(() => {});
+      if (isMnt && !mnt.loaded) {
+        loadMaintainerRepos();
+      }
+    }
+
+    tabContributor?.addEventListener("click", () => switchRoleTab("contributor"));
+    tabMaintainer?.addEventListener("click", () => switchRoleTab("maintainer"));
+
+    // ---- Targeted Repo + Issue # Apply (Side Panel) -----------------------
+    const targetRepoEl = $("targetRepo");
+    const targetIssuesEl = $("targetIssues");
+    const targetMaxPerRepoEl = $("targetMaxPerRepo");
+    const parsedCountPill = $("parsedCountPill");
+    const targetPreviewBtn = $("targetPreviewBtn");
+    const targetApplyBtn = $("targetApplyBtn");
+    const favChipsEl = $("favChips");
+    const reportCard = $("reportCard");
+    const reportRepoTitle = $("reportRepoTitle");
+    const reportRepoMeta = $("reportRepoMeta");
+    const reportBadges = $("reportBadges");
+    const reportList = $("reportList");
+
+    function updateParsedIssueCount() {
+      if (!targetIssuesEl || !parsedCountPill) return;
+      const raw = targetIssuesEl.value;
+      const nums = S.parseIssueNumbers(raw);
+      parsedCountPill.textContent = `${nums.length} issue${nums.length === 1 ? "" : "s"}`;
+
+      // Auto-fill Repo if user pasted full GitHub issue URLs and Repo field is empty
+      if (targetRepoEl && !targetRepoEl.value.trim()) {
+        const inferred = S.extractRepoFromText(raw);
+        if (inferred) {
+          targetRepoEl.value = inferred.displayFullName;
+        }
+      }
+    }
+
+    function renderFavoriteChips() {
+      if (!favChipsEl) return;
+      favChipsEl.textContent = "";
+      const favs = settings.autoApply?.favorites || [];
+      favs.slice(0, 8).forEach((fav) => {
+        if (!fav?.fullName) return;
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "fav-chip";
+        chip.textContent = fav.fullName;
+        chip.title = `Use ${fav.fullName}`;
+        chip.addEventListener("click", () => {
+          if (targetRepoEl) {
+            targetRepoEl.value = fav.fullName;
+            targetIssuesEl?.focus();
+          }
+        });
+        favChipsEl.appendChild(chip);
+      });
+    }
+
+    function renderTargetedReport(report) {
+      if (!reportCard || !report) return;
+      lastReport = report;
+      reportCard.classList.remove("hidden");
+
+      const repoName = report.repo?.fullName || report.repoInput || "Repository";
+      reportRepoTitle.textContent =
+        (report.dryRun ? "Preview · " : "") + repoName;
+
+      const metaParts = [];
+      if (report.repo?.pointsRemaining !== null && report.repo?.pointsRemaining !== undefined) {
+        metaParts.push(`${formatNum(report.repo.pointsRemaining)} repo pts left`);
+      }
+      if (report.quotaAfter) {
+        metaParts.push(
+          `Quota ${report.quotaAfter.used}/${report.quotaAfter.limit}`,
+        );
+      }
+      if (report.completedAt) {
+        metaParts.push(
+          new Date(report.completedAt).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+        );
+      }
+      reportRepoMeta.textContent = metaParts.join(" · ");
+
+      reportBadges.textContent = "";
+      const s = report.summary || {};
+      const addBadge = (label, cls) => {
+        const b = document.createElement("span");
+        b.className = `r-badge ${cls}`;
+        b.textContent = label;
+        reportBadges.appendChild(b);
+      };
+      if (report.dryRun) {
+        addBadge(`${s.ready || 0} Ready`, "info");
+      } else {
+        addBadge(`${s.applied || 0} Applied`, "ok");
+      }
+      if (s.skipped) addBadge(`${s.skipped} Skipped`, "warn");
+      if (s.failed) addBadge(`${s.failed} Failed`, "err");
+      if (report.maxPerRepo) {
+        addBadge(
+          `Repo cap ${Math.min(report.repoPendingAfter ?? 0, report.maxPerRepo)}/${report.maxPerRepo}`,
+          "",
+        );
+      }
+
+      reportList.textContent = "";
+      for (const item of report.items || []) {
+        const row = document.createElement("div");
+        row.className = "report-row";
+
+        const top = document.createElement("div");
+        top.className = "report-row-top";
+
+        const tag = document.createElement("span");
+        tag.className = `st-tag ${item.status || ""}`;
+        tag.textContent = statusTagLabel(item.status);
+        top.appendChild(tag);
+
+        if (item.issueId) {
+          const a = document.createElement("a");
+          a.className = "report-link";
+          a.href = safeHttpUrl(S.buildIssueUrl(item.issueId, "contributors"));
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = `#${item.issueNumber} ${item.title || ""}`.trim();
+          top.appendChild(a);
+        } else {
+          const span = document.createElement("span");
+          span.className = "report-link";
+          span.textContent = `#${item.issueNumber}${item.title ? " " + item.title : ""}`;
+          top.appendChild(span);
+        }
+
+        if (item.points) {
+          const pts = document.createElement("span");
+          pts.className = "pts-tag";
+          pts.textContent = `${item.points} pts`;
+          top.appendChild(pts);
+        }
+
+        row.appendChild(top);
+
+        if (item.reason) {
+          const rsn = document.createElement("div");
+          rsn.className = "report-reason";
+          rsn.textContent = item.reason;
+          row.appendChild(rsn);
+        }
+        reportList.appendChild(row);
+      }
+    }
+
+    async function runTargeted(dryRun) {
+      if (!targetRepoEl || !targetIssuesEl) return;
+      const repoInput = targetRepoEl.value.trim();
+      const rawNums = targetIssuesEl.value.trim();
+      const issueNumbers = S.parseIssueNumbers(rawNums);
+      const maxPerRepo = Math.max(
+        1,
+        Math.min(20, Number(targetMaxPerRepoEl?.value) || 4),
+      );
+      const message = (messageEl?.value || "").trim();
+
+      if (!repoInput) {
+        return setStatus("Enter a repository (owner/repo or GitHub URL).", "err");
+      }
+      if (!issueNumbers.length) {
+        return setStatus(
+          "Enter at least one issue number (e.g. 200, 300, 400 or 1254-1257).",
+          "err",
+        );
+      }
+      if (!dryRun && message.length < 10) {
+        return setStatus(
+          "Application message must be at least 10 characters.",
+          "err",
+        );
+      }
+
+      await resolveProgram();
+      await S.saveSettings({ message, maxPerRepo });
+      await S.setLocal({ lastTargetRepo: repoInput });
+
+      if (targetPreviewBtn) targetPreviewBtn.disabled = true;
+      if (targetApplyBtn) targetApplyBtn.disabled = true;
+      setStatus(
+        dryRun
+          ? `Checking ${issueNumbers.length} issue(s) on ${repoInput}…`
+          : `Applying to ${issueNumbers.length} issue(s) on ${repoInput}…`,
+        "info",
+      );
+
+      const res = await S.applyTargetedIssues({
+        repoInput,
+        issueNumbers,
+        message,
+        maxPerRepo,
+        programId,
+        dryRun,
+      });
+
+      if (targetPreviewBtn) targetPreviewBtn.disabled = false;
+      if (targetApplyBtn) targetApplyBtn.disabled = false;
+
+      if (!res.ok) {
+        setStatus(res.error || "Targeted apply failed.", "err");
+        return;
+      }
+
+      renderTargetedReport(res);
+      const s = res.summary || {};
+      if (dryRun) {
+        setStatus(
+          `Preview done: ${s.ready || 0} ready, ${s.skipped || 0} skipped.`,
+          "info",
+        );
+      } else {
+        setStatus(
+          `Finished: ${s.applied || 0} applied, ${s.skipped || 0} skipped, ${s.failed || 0} failed.`,
+          s.failed ? "err" : "ok",
+        );
+        await Promise.all([renderQuota(), renderHistory(), renderAuto()]);
+      }
+    }
+
+    targetIssuesEl?.addEventListener("input", updateParsedIssueCount);
+    targetPreviewBtn?.addEventListener("click", () => runTargeted(true));
+    targetApplyBtn?.addEventListener("click", () => runTargeted(false));
+
+    $("copyReportBtn")?.addEventListener("click", async () => {
+      if (!lastReport) return;
+      const text = S.formatApplyReportText(lastReport);
+      try {
+        await navigator.clipboard.writeText(text);
+        setStatus("Report summary copied to clipboard.", "ok");
+      } catch (_) {
+        setStatus("Could not access clipboard.", "err");
+      }
+    });
+
+    $("clearReportBtn")?.addEventListener("click", async () => {
+      lastReport = null;
+      reportCard?.classList.add("hidden");
+      await S.setLastTargetedReport(null);
+    });
+
+    // ---- Current page + base controls -------------------------------------
     async function initPage() {
       settings = await S.getSettings();
-      messageEl.value = settings.message;
+      if (messageEl) {
+        messageEl.value = settings.message;
+        updateMsgCharHint();
+      }
+      if (targetMaxPerRepoEl) {
+        targetMaxPerRepoEl.value = String(settings.maxPerRepo || 4);
+      }
 
-      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tabs = await chrome.tabs.query({
+        active: true,
+        currentWindow: true,
+      });
       activeTab = tabs[0];
       ctx = activeTab ? S.parseWaveContext(activeTab.url) : null;
       await resolveProgram();
 
-      if (!ctx) {
-        ctxTitle.textContent = "Not on a Drips Wave page";
-        ctxSub.textContent = "Open a Wave issue to apply.";
-        applyBtn.disabled = true;
-      } else if (ctx.isIssueDetail) {
-        ctxTitle.textContent = "Ready to apply";
-        ctxSub.textContent = ctx.issueId;
-        applyBtn.disabled = false;
-      } else {
-        ctxTitle.textContent = "On the issues list";
-        ctxSub.textContent =
-          "Open an issue (or use the checkboxes on the list for bulk apply).";
-        applyBtn.disabled = true;
+      if (ctxTitle && ctxSub && applyBtn) {
+        if (!ctx) {
+          ctxTitle.textContent = "Not on a Drips Wave page";
+          ctxSub.textContent = "Use Targeted Apply above or open a Wave issue.";
+          applyBtn.disabled = true;
+        } else if (ctx.isIssueDetail) {
+          ctxTitle.textContent = "Ready to apply to current issue";
+          ctxSub.textContent = ctx.issueId;
+          applyBtn.disabled = false;
+        } else {
+          ctxTitle.textContent = `On Drips Wave (${ctx.viewRole || "issues"} list)`;
+          ctxSub.textContent =
+            "Open an issue, use checkboxes on the list, or use Targeted Apply above.";
+          applyBtn.disabled = true;
+        }
       }
 
-      await Promise.all([renderAuto(), quota ? renderQuota() : Promise.resolve()]);
+      renderFavoriteChips();
+
+      if (quota) {
+        const [savedRepo, savedReport, savedRoleTab] = await Promise.all([
+          S.getLocal("lastTargetRepo", ""),
+          S.getLastTargetedReport(),
+          S.getLocal("activeRoleTab", "contributor"),
+        ]);
+        if (targetRepoEl && savedRepo && !targetRepoEl.value) {
+          targetRepoEl.value = savedRepo;
+        }
+        if (savedReport) {
+          renderTargetedReport(savedReport);
+        }
+        if (ctx?.viewRole === "maintainers") {
+          switchRoleTab("maintainer");
+        } else if (savedRoleTab === "maintainer") {
+          switchRoleTab("maintainer");
+        }
+      }
+
+      await Promise.all([
+        renderAuto(),
+        quota ? renderQuota() : Promise.resolve(),
+      ]);
     }
 
-    messageEl.addEventListener("input", () => {
+    messageEl?.addEventListener("input", () => {
       settings.message = messageEl.value;
+      updateMsgCharHint();
     });
 
-    $("saveBtn").addEventListener("click", async () => {
-      settings.message = messageEl.value;
-      await S.saveSettings({ message: messageEl.value });
-      setStatus("Saved as default message.", "ok");
+    $("saveBtn")?.addEventListener("click", async () => {
+      const msg = messageEl ? messageEl.value : settings.message;
+      settings.message = msg;
+      const cap = targetMaxPerRepoEl
+        ? Math.max(1, Math.min(20, Number(targetMaxPerRepoEl.value) || 4))
+        : settings.maxPerRepo || 4;
+      await S.saveSettings({ message: msg, maxPerRepo: cap });
+      setStatus("Saved default message & settings.", "ok");
     });
 
-    $("openBtn").addEventListener("click", () => {
-      if (ctx && activeTab) chrome.tabs.update(activeTab.id, { url: activeTab.url });
+    $("openBtn")?.addEventListener("click", () => {
+      if (activeTab?.id && activeTab?.url) {
+        chrome.tabs.update(activeTab.id, { url: activeTab.url });
+      }
     });
 
     const sidebarBtn = $("openSidebar");
@@ -87,10 +479,15 @@
       });
     }
 
-    applyBtn.addEventListener("click", async () => {
+    applyBtn?.addEventListener("click", async () => {
       if (!ctx || !ctx.issueId) return;
-      const message = messageEl.value.trim();
-      if (!message) return setStatus("Write a message first.", "err");
+      const message = (messageEl?.value || "").trim();
+      if (message.length < 10) {
+        return setStatus(
+          "Application message must be at least 10 characters.",
+          "err",
+        );
+      }
       await resolveProgram();
 
       applyBtn.disabled = true;
@@ -103,7 +500,6 @@
         await S.pushHistory({
           issueId: ctx.issueId,
           programId,
-          programSlug: ctx.programSlug,
           message,
           source: "manual",
           ok: true,
@@ -114,7 +510,6 @@
         await S.pushHistory({
           issueId: ctx.issueId,
           programId,
-          programSlug: ctx.programSlug,
           message,
           source: "manual",
           ok: false,
@@ -126,48 +521,51 @@
       if (quota) await renderQuota();
     });
 
-    function describeError(res) {
-      const status = res && res.status;
-      const err = (res && res.error) || "Unknown error";
-      if (status === 401 || status === 403)
-        return "Not authorized — log in to Drips in this browser.";
-      if (status === 409) return "You already applied to this issue.";
-      if (status === 429) return "Rate limited — retry shortly.";
-      return err;
-    }
-
-    // ---- Auto-apply ----
+    // ---- Auto-apply --------------------------------------------------------
     async function renderAuto() {
       const st = await S.getAutoStatus();
       if (!st.ok) return;
       const dot = $("autoDot");
-      $("autoTitle").textContent = st.running
+      const titleEl = $("autoTitle");
+      const toggleEl = $("autoToggle");
+      const subEl = $("autoSub");
+      if (!dot || !titleEl || !toggleEl || !subEl) return;
+
+      titleEl.textContent = st.running
         ? "Auto-apply: Scanning…"
         : st.enabled
           ? "Auto-apply: On"
           : "Auto-apply: Off";
-      dot.className = "auto-dot" + (st.running ? " busy" : st.enabled ? " on" : "");
-      $("autoToggle").textContent = st.enabled ? "Disable" : "Enable";
+      dot.className =
+        "auto-dot" + (st.running ? " busy" : st.enabled ? " on" : "");
+      toggleEl.textContent = st.enabled ? "Disable" : "Enable";
       const when = st.lastScanAt
         ? new Date(st.lastScanAt).toLocaleTimeString([], {
             hour: "2-digit",
             minute: "2-digit",
           })
         : "never";
-      $("autoSub").textContent =
-        `Last scan: ${when} · ${st.totalApplied || 0} applied` +
+      const scopeLabel =
+        st.scope === "favorites"
+          ? `Favorites (${(st.favorites || []).length})`
+          : "All repos";
+      subEl.textContent =
+        `${scopeLabel} · Last scan: ${when} · ${st.totalApplied || 0} applied` +
         (st.lastError ? " · " + st.lastError : "");
     }
 
-    $("autoToggle").addEventListener("click", async () => {
+    $("autoToggle")?.addEventListener("click", async () => {
       const st = await S.getAutoStatus();
       if (!st.ok) return;
       await S.saveAutoSettings({ enabled: !st.enabled });
       await renderAuto();
-      setStatus(st.enabled ? "Auto-apply disabled." : "Auto-apply enabled.", "ok");
+      setStatus(
+        st.enabled ? "Auto-apply disabled." : "Auto-apply enabled.",
+        "ok",
+      );
     });
 
-    $("autoScan").addEventListener("click", async () => {
+    $("autoScan")?.addEventListener("click", async () => {
       const btn = $("autoScan");
       btn.disabled = true;
       btn.textContent = "Scanning…";
@@ -186,19 +584,23 @@
       if (quota) await renderQuota();
     });
 
-    $("autoSettings").addEventListener("click", () => {
+    $("autoSettings")?.addEventListener("click", () => {
       chrome.runtime.openOptionsPage();
     });
 
-    // ---- Quota (side panel only) ----
+    // ---- Quota (Side Panel) -----------------------------------------------
     async function renderQuota() {
       const pid = await resolveProgram();
-      if (!pid) return;
+      if (!pid || !$("quotaList")) return;
       let data = await S.getQuotaDetails(pid);
       if (!data.ok) {
         const cached = await S.getAutoQuota();
         if (cached) data = { ok: true, ...cached };
-        else return;
+        else {
+          $("quotaNote").textContent =
+            data.error || "Sign in to drips.network/wave to view quota.";
+          return;
+        }
       }
       await S.setAutoQuota({ ...data, at: Date.now() });
 
@@ -207,20 +609,45 @@
       const remaining = Number(data.remaining ?? Math.max(0, limit - used));
       $("quotaUsed").textContent = String(used);
       $("quotaLimit").textContent = String(limit);
-      $("quotaRemaining").textContent = String(remaining);
-      $("quotaBar").style.width = `${Math.min(100, (used / limit) * 100)}%`;
+      $("quotaRemaining").textContent = `${remaining} left`;
+      $("quotaBar").style.width = `${Math.min(100, (used / Math.max(1, limit)) * 100)}%`;
       $("quotaBar").classList.toggle("full", used >= limit);
       $("quotaNote").textContent =
         remaining === 0
           ? "Limit reached — a slot frees when an application is assigned or withdrawn."
-          : `${remaining} slot${remaining === 1 ? "" : "s"} available.`;
+          : `${remaining} global slot${remaining === 1 ? "" : "s"} available.`;
 
-      const list = $("quotaList");
-      list.innerHTML = "";
       const apps = Array.isArray(data.applications) ? data.applications : [];
       const counting = apps.filter((a) => a.countsTowardQuota !== false);
+
+      // Per-repo pending breakdown chips
+      const repoCapEl = $("repoCapSummary");
+      if (repoCapEl) {
+        repoCapEl.textContent = "";
+        const perRepoMap = new Map();
+        const cap = Number(settings.maxPerRepo) || 4;
+        for (const a of counting) {
+          const full = a.issue?.repo?.gitHubRepoFullName;
+          if (!full) continue;
+          perRepoMap.set(full, (perRepoMap.get(full) || 0) + 1);
+        }
+        perRepoMap.forEach((cnt, full) => {
+          const chip = document.createElement("span");
+          chip.className = "repo-cap-chip" + (cnt >= cap ? " at-cap" : "");
+          const shortName = full.split("/")[1] || full;
+          chip.textContent = `${shortName}: ${cnt}/${cap}`;
+          chip.title = `${full} — ${cnt} active out of ${cap} per-repo cap`;
+          repoCapEl.appendChild(chip);
+        });
+      }
+
+      const list = $("quotaList");
+      list.textContent = "";
       if (!counting.length) {
-        list.innerHTML = '<div class="empty">No active applications.</div>';
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "No active applications.";
+        list.appendChild(empty);
         return;
       }
       counting.forEach((app) => {
@@ -231,22 +658,23 @@
         main.className = "qa-main";
         const title = document.createElement("a");
         title.className = "qa-title";
-        title.href = `https://www.drips.network/wave/${
-          ctx?.programSlug || "stellar"
-        }/issues/${app.issue?.id}`;
+        title.href = safeHttpUrl(S.buildIssueUrl(app.issue?.id, "contributors"));
         title.target = "_blank";
-        title.rel = "noopener";
+        title.rel = "noopener noreferrer";
         title.textContent =
-          app.issue?.title || `Issue ${(app.issue?.id || "").slice(0, 8)}`;
+          `#${app.issue?.gitHubIssueNumber ?? "?"} ` +
+          (app.issue?.title || `Issue ${(app.issue?.id || "").slice(0, 8)}`);
+
         const meta = document.createElement("div");
         meta.className = "qa-meta";
-        meta.textContent = `#${app.issue?.gitHubIssueNumber ?? "?"} · ${
+        const repoShort = app.issue?.repo?.gitHubRepoFullName || "";
+        meta.textContent = `${repoShort ? repoShort + " · " : ""}${
           app.status || "pending"
         } · ${new Date(app.appliedAt).toLocaleDateString()}`;
-        main.appendChild(title);
-        main.appendChild(meta);
+        main.append(title, meta);
 
         const withdraw = document.createElement("button");
+        withdraw.type = "button";
         withdraw.className = "btn tiny";
         withdraw.textContent = "Withdraw";
         withdraw.addEventListener("click", async () => {
@@ -257,11 +685,7 @@
           if (!window.confirm(msg)) return;
           withdraw.disabled = true;
           withdraw.textContent = "…";
-          const res = await S.withdrawApplication(
-            pid,
-            app.issue?.id,
-            app.id,
-          );
+          const res = await S.withdrawApplication(pid, app.issue?.id, app.id);
           if (res.ok) {
             setStatus("Application withdrawn — slot freed.", "ok");
           } else {
@@ -271,61 +695,819 @@
           await renderAuto();
         });
 
-        row.appendChild(main);
-        row.appendChild(withdraw);
+        row.append(main, withdraw);
         list.appendChild(row);
       });
     }
 
-    const quotaRefresh = $("quotaRefresh");
-    if (quotaRefresh) {
-      quotaRefresh.addEventListener("click", async () => {
-        await renderQuota();
-        setStatus("Quota refreshed.", "ok");
-      });
-    }
-
-    // ---- History ----
-    const historyPanel = $("historyPanel");
-    $("historyBtn").addEventListener("click", () => {
-      historyPanel.classList.toggle("hidden");
-      renderHistory();
+    $("quotaRefresh")?.addEventListener("click", async () => {
+      await renderQuota();
+      setStatus("Quota refreshed.", "ok");
     });
-    $("clearHistory").addEventListener("click", async () => {
-      await new Promise((r) => chrome.storage.local.set({ history: [] }, r));
+
+    // ---- History -----------------------------------------------------------
+    const historyPanel = $("historyPanel");
+    $("historyBtn")?.addEventListener("click", () => {
+      if (!historyPanel) return;
+      const nowHidden = historyPanel.classList.toggle("hidden");
+      const btn = $("historyBtn");
+      if (btn && btn.classList.contains("link")) {
+        btn.textContent = nowHidden ? "Show" : "Hide";
+      }
+      if (!nowHidden) renderHistory();
+    });
+
+    $("clearHistory")?.addEventListener("click", async () => {
+      await S.setLocal({ history: [] });
       renderHistory();
     });
 
     async function renderHistory() {
       const list = $("historyList");
+      if (!list) return;
       const items = await S.getHistory();
-      list.innerHTML = "";
+      list.textContent = "";
       if (!items.length) {
-        list.innerHTML = '<div class="empty">No applications yet.</div>';
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "No applications yet.";
+        list.appendChild(empty);
         return;
       }
       items.slice(0, 50).forEach((it) => {
         const row = document.createElement("div");
         row.className = "history-item";
-        const state = document.createElement("span");
-        state.className = "hi-state " + (it.ok ? "ok" : "err");
-        state.textContent = it.ok ? "ok" : "fail";
+        const st = document.createElement("span");
+        st.className = "hi-state " + (it.ok ? "ok" : "err");
+        st.textContent = it.ok ? "ok" : "fail";
         const meta = document.createElement("span");
         meta.className = "hi-meta";
-        const when = new Date(it.at).toLocaleString();
-        meta.textContent = (it.issueId || "").slice(0, 8) + "… · " + when;
-        if (it.source === "auto") meta.textContent += " · auto";
+        const when = new Date(it.at).toLocaleString([], {
+          month: "short",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+        const label = it.issueNumber
+          ? `#${it.issueNumber}${it.repo ? " · " + it.repo.split("/")[1] : ""}`
+          : (it.issueId || "").slice(0, 8) + "…";
+        meta.textContent = `${label} · ${when}${it.source ? " · " + it.source : ""}`;
         if (it.error) meta.title = it.error;
-        row.appendChild(state);
-        row.appendChild(meta);
+        row.append(st, meta);
         list.appendChild(row);
       });
     }
 
+    // ==================== MAINTAINER WORKSPACE (Side Panel) =================
+    const mntRepoSelect = $("mntRepoSelect");
+    const mntBudgetBox = $("mntBudgetBox");
+    const mntRepoEmpty = $("mntRepoEmpty");
+    const mntIssuesCard = $("mntIssuesCard");
+    const mntBulkCard = $("mntBulkCard");
+    const mntIssuesList = $("mntIssuesList");
+    const mntIssuesTitle = $("mntIssuesTitle");
+    const mntIssuesCount = $("mntIssuesCount");
+    const mntBacklogList = $("mntBacklogList");
+    const mntBulkNumbers = $("mntBulkNumbers");
+    const mntComplexity = $("mntComplexity");
+    const mntProjectedCost = $("mntProjectedCost");
+    const mntAddToWaveBtn = $("mntAddToWaveBtn");
+    const mntBulkCount = $("mntBulkCount");
+    const mntBacklogFilter = $("mntBacklogFilter");
+
+    function getSelectedMaintainerRepo() {
+      return mnt.repos.find((r) => r.repoId === mnt.selectedRepoId) || null;
+    }
+
+    function renderMaintainerBudget() {
+      const repo = getSelectedMaintainerRepo();
+      if (!mntBudgetBox) return;
+      if (!repo) {
+        mntBudgetBox.classList.add("hidden");
+        return;
+      }
+      mntBudgetBox.classList.remove("hidden");
+      const used = Number(repo.pointsUsed ?? 0);
+      const budget = Number(repo.pointsBudget ?? 20000);
+      const remaining =
+        repo.pointsRemaining !== null && repo.pointsRemaining !== undefined
+          ? Number(repo.pointsRemaining)
+          : Math.max(0, budget - used);
+
+      $("mntPointsRemaining").textContent = formatNum(remaining);
+      $("mntPointsFrac").textContent = `${formatNum(used)} / ${formatNum(budget)} used`;
+      const pct = budget > 0 ? Math.min(100, (used / budget) * 100) : 0;
+      const bar = $("mntBudgetBar");
+      bar.style.width = `${pct}%`;
+      bar.classList.toggle("full", remaining <= 0);
+      $("mntIssueCount").textContent = `${repo.issueCount || 0} wave issue${repo.issueCount === 1 ? "" : "s"}`;
+      $("mntOrgPoints").textContent =
+        repo.orgPointsRemaining !== null && repo.orgPointsRemaining !== undefined
+          ? `Org left: ${formatNum(repo.orgPointsRemaining)} pts`
+          : "";
+      updateBulkAddEstimate();
+    }
+
+    async function loadMaintainerRepos() {
+      if (!mntRepoSelect) return;
+      mnt.loaded = true;
+      await resolveProgram();
+
+      mntRepoSelect.textContent = "";
+      const loadingOpt = document.createElement("option");
+      loadingOpt.value = "";
+      loadingOpt.textContent = "Loading your approved repos…";
+      mntRepoSelect.appendChild(loadingOpt);
+
+      const res = await S.getMaintainerRepos(programId);
+      mntRepoSelect.textContent = "";
+
+      if (!res.ok) {
+        mntBudgetBox?.classList.add("hidden");
+        if (mntRepoEmpty) {
+          mntRepoEmpty.classList.remove("hidden");
+          mntRepoEmpty.textContent =
+            res.error || "Sign in to drips.network/wave to load maintainer repos.";
+        }
+        return;
+      }
+
+      mnt.repos = res.repos || [];
+      if (!mnt.repos.length) {
+        mntBudgetBox?.classList.add("hidden");
+        if (mntRepoEmpty) {
+          mntRepoEmpty.classList.remove("hidden");
+          mntRepoEmpty.textContent =
+            "No approved maintainer repos found for your account in this Wave.";
+        }
+        return;
+      }
+
+      mntRepoEmpty?.classList.add("hidden");
+      const savedRepoId = await S.getLocal("lastMaintainerRepoId", "");
+      if (
+        !mnt.selectedRepoId ||
+        !mnt.repos.some((r) => r.repoId === mnt.selectedRepoId)
+      ) {
+        mnt.selectedRepoId = mnt.repos.some((r) => r.repoId === savedRepoId)
+          ? savedRepoId
+          : mnt.repos[0].repoId;
+      }
+
+      for (const r of mnt.repos) {
+        const opt = document.createElement("option");
+        opt.value = r.repoId;
+        opt.textContent = `${r.fullName} (${formatNum(r.pointsRemaining)} pts left)`;
+        if (r.repoId === mnt.selectedRepoId) opt.selected = true;
+        mntRepoSelect.appendChild(opt);
+      }
+
+      renderMaintainerBudget();
+      await loadMaintainerCurrentView();
+    }
+
+    function setMaintainerMode(mode) {
+      mnt.mode = mode;
+      document.querySelectorAll("[data-mnt-mode]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.mntMode === mode);
+      });
+      const isBulk = mode === "backlog";
+      mntIssuesCard?.classList.toggle("hidden", isBulk);
+      mntBulkCard?.classList.toggle("hidden", !isBulk);
+      if (mnt.selectedRepoId) {
+        loadMaintainerCurrentView();
+      }
+    }
+
+    document.querySelectorAll("[data-mnt-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => setMaintainerMode(btn.dataset.mntMode));
+    });
+
+    mntRepoSelect?.addEventListener("change", async () => {
+      mnt.selectedRepoId = mntRepoSelect.value;
+      mnt.expandedIssueId = null;
+      mnt.applicantsByIssue.clear();
+      mnt.selectedBacklogIds.clear();
+      await S.setLocal({ lastMaintainerRepoId: mnt.selectedRepoId });
+      renderMaintainerBudget();
+      await loadMaintainerCurrentView();
+    });
+
+    $("mntRefreshBtn")?.addEventListener("click", async () => {
+      mnt.applicantsByIssue.clear();
+      await loadMaintainerRepos();
+      setStatus("Maintainer data refreshed.", "ok");
+    });
+
+    async function loadMaintainerCurrentView() {
+      if (!mnt.selectedRepoId) return;
+      await resolveProgram();
+
+      if (mnt.mode === "backlog") {
+        if (mntBacklogList) {
+          mntBacklogList.textContent = "";
+          const el = document.createElement("div");
+          el.className = "empty";
+          el.textContent = "Loading eligible backlog issues…";
+          mntBacklogList.appendChild(el);
+        }
+        const res = await S.getMaintainerRepoIssues(
+          programId,
+          mnt.selectedRepoId,
+          "backlog",
+        );
+        if (!res.ok) {
+          mntBacklogList.textContent = "";
+          const err = document.createElement("div");
+          err.className = "empty";
+          err.textContent = res.error || "Could not load backlog issues.";
+          mntBacklogList.appendChild(err);
+          return;
+        }
+        mnt.backlogIssues = res.issues || [];
+        mnt.selectedBacklogIds.clear();
+        renderBacklogList();
+        return;
+      }
+
+      if (mntIssuesTitle) {
+        mntIssuesTitle.textContent =
+          mnt.mode === "pending"
+            ? "Issues waiting for review"
+            : "All open Wave issues";
+      }
+      if (mntIssuesList) {
+        mntIssuesList.textContent = "";
+        const loading = document.createElement("div");
+        loading.className = "empty";
+        loading.textContent = "Loading issues…";
+        mntIssuesList.appendChild(loading);
+      }
+
+      const res = await S.getMaintainerRepoIssues(
+        programId,
+        mnt.selectedRepoId,
+        mnt.mode,
+      );
+      if (!res.ok) {
+        mntIssuesList.textContent = "";
+        const err = document.createElement("div");
+        err.className = "empty";
+        err.textContent = res.error || "Could not load issues.";
+        mntIssuesList.appendChild(err);
+        return;
+      }
+      mnt.issues = res.issues || [];
+      if (mntIssuesCount) mntIssuesCount.textContent = String(res.total ?? mnt.issues.length);
+      renderMaintainerIssues();
+    }
+
+    function renderMaintainerIssues() {
+      if (!mntIssuesList) return;
+      mntIssuesList.textContent = "";
+      if (!mnt.issues.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent =
+          mnt.mode === "pending"
+            ? "No unassigned issues with pending applicants right now."
+            : "No open issues in this Wave yet. Use 'Bulk Add to Wave' to add some.";
+        mntIssuesList.appendChild(empty);
+        return;
+      }
+
+      for (const issue of mnt.issues) {
+        const card = document.createElement("div");
+        card.className = "mnt-issue";
+
+        const top = document.createElement("div");
+        top.className = "mnt-issue-top";
+
+        const titleLink = document.createElement("a");
+        titleLink.className = "mnt-issue-title";
+        titleLink.href = safeHttpUrl(S.buildIssueUrl(issue.id, "maintainers"));
+        titleLink.target = "_blank";
+        titleLink.rel = "noopener noreferrer";
+        titleLink.textContent = `#${issue.gitHubIssueNumber} ${issue.title}`;
+        top.appendChild(titleLink);
+
+        if (issue.points) {
+          const pts = document.createElement("span");
+          pts.className = "pts-tag";
+          pts.textContent = `${issue.points} pts`;
+          top.appendChild(pts);
+        }
+        card.appendChild(top);
+
+        const meta = document.createElement("div");
+        meta.className = "mnt-issue-meta";
+        const appBadge = document.createElement("span");
+        appBadge.className =
+          "r-badge " + (issue.pendingApplicationsCount > 0 ? "info" : "");
+        appBadge.textContent = `${issue.pendingApplicationsCount} pending`;
+        meta.appendChild(appBadge);
+
+        if (issue.assignedApplicant) {
+          const asg = document.createElement("span");
+          asg.className = "r-badge ok";
+          asg.textContent = `Assigned: @${issue.assignedApplicant.gitHubUsername}`;
+          meta.appendChild(asg);
+        }
+
+        // Inline complexity selector
+        const cplxSel = document.createElement("select");
+        cplxSel.className = "cplx-select";
+        cplxSel.title = "Change issue complexity / points";
+        [
+          ["small", "Trivial (100)"],
+          ["medium", "Medium (150)"],
+          ["large", "High (200)"],
+        ].forEach(([val, lbl]) => {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = lbl;
+          if (issue.complexity === val) opt.selected = true;
+          cplxSel.appendChild(opt);
+        });
+        cplxSel.addEventListener("change", async () => {
+          const nextCplx = cplxSel.value;
+          cplxSel.disabled = true;
+          const r = await S.updateIssueComplexity(programId, issue.id, nextCplx);
+          cplxSel.disabled = false;
+          if (r.ok) {
+            issue.complexity = nextCplx;
+            issue.points = S.complexityToPoints(nextCplx);
+            setStatus(
+              `Updated #${issue.gitHubIssueNumber} to ${S.complexityLabel(nextCplx)} (${issue.points} pts).`,
+              "ok",
+            );
+            await loadMaintainerRepos();
+          } else {
+            setStatus(r.error || "Could not update complexity.", "err");
+          }
+        });
+        meta.appendChild(cplxSel);
+        card.appendChild(meta);
+
+        const actions = document.createElement("div");
+        actions.className = "mnt-issue-actions";
+
+        const isExpanded = mnt.expandedIssueId === issue.id;
+        const reviewBtn = document.createElement("button");
+        reviewBtn.type = "button";
+        reviewBtn.className = "btn tiny" + (isExpanded ? "" : " primary");
+        reviewBtn.textContent = isExpanded
+          ? "Hide Applicants"
+          : issue.assignedApplicant
+            ? "View Applicants"
+            : `Review Applicants (${issue.pendingApplicationsCount})`;
+        reviewBtn.addEventListener("click", async () => {
+          if (mnt.expandedIssueId === issue.id) {
+            mnt.expandedIssueId = null;
+            renderMaintainerIssues();
+            return;
+          }
+          mnt.expandedIssueId = issue.id;
+          renderMaintainerIssues();
+          if (!mnt.applicantsByIssue.has(issue.id)) {
+            const r = await S.getIssueApplicants(programId, issue.id);
+            if (r.ok) {
+              mnt.applicantsByIssue.set(issue.id, r.applications || []);
+            } else {
+              mnt.applicantsByIssue.set(issue.id, { error: r.error || "Failed to load" });
+            }
+            renderMaintainerIssues();
+          }
+        });
+        actions.appendChild(reviewBtn);
+
+        if (!issue.assignedApplicant) {
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "btn tiny";
+          rmBtn.textContent = "Remove";
+          rmBtn.title = "Remove issue from this Wave";
+          rmBtn.addEventListener("click", async () => {
+            if (!window.confirm(`Remove #${issue.gitHubIssueNumber} from this Wave?`)) {
+              return;
+            }
+            rmBtn.disabled = true;
+            const r = await S.removeIssueFromWave(programId, issue.id);
+            if (r.ok) {
+              setStatus(`Removed #${issue.gitHubIssueNumber} from Wave.`, "ok");
+              await loadMaintainerRepos();
+            } else {
+              rmBtn.disabled = false;
+              setStatus(r.error || "Could not remove issue.", "err");
+            }
+          });
+          actions.appendChild(rmBtn);
+        }
+
+        card.appendChild(actions);
+
+        if (isExpanded) {
+          const box = document.createElement("div");
+          box.className = "applicants-box";
+          const cached = mnt.applicantsByIssue.get(issue.id);
+
+          if (!cached) {
+            const l = document.createElement("div");
+            l.className = "empty";
+            l.textContent = "Loading applicants & OSS metrics…";
+            box.appendChild(l);
+          } else if (cached.error) {
+            const err = document.createElement("div");
+            err.className = "empty";
+            err.textContent = cached.error;
+            box.appendChild(err);
+          } else if (!cached.length) {
+            const none = document.createElement("div");
+            none.className = "empty";
+            none.textContent = "No applicants yet.";
+            box.appendChild(none);
+          } else {
+            cached.forEach((app) => {
+              box.appendChild(buildApplicantCard(issue, app));
+            });
+          }
+          card.appendChild(box);
+        }
+
+        mntIssuesList.appendChild(card);
+      }
+    }
+
+    function buildApplicantCard(issue, app) {
+      const el = document.createElement("div");
+      el.className = "applicant-card";
+
+      const head = document.createElement("div");
+      head.className = "applicant-head";
+
+      if (app.applicant?.gitHubAvatarUrl) {
+        const img = document.createElement("img");
+        img.className = "applicant-avatar";
+        img.src = safeHttpUrl(app.applicant.gitHubAvatarUrl);
+        img.alt = "";
+        head.appendChild(img);
+      }
+
+      const nameLink = document.createElement("a");
+      nameLink.className = "applicant-name";
+      const uname = app.applicant?.gitHubUsername || "unknown";
+      nameLink.href = safeHttpUrl(`https://github.com/${encodeURIComponent(uname)}`);
+      nameLink.target = "_blank";
+      nameLink.rel = "noopener noreferrer";
+      nameLink.textContent = `@${uname}`;
+      head.appendChild(nameLink);
+
+      if (app.applicant?.verified) {
+        const v = document.createElement("span");
+        v.className = "verified-dot";
+        v.title = "Verified Drips contributor";
+        v.textContent = "✓";
+        head.appendChild(v);
+      }
+
+      const statusBadge = document.createElement("span");
+      statusBadge.className =
+        "r-badge " +
+        (app.status === "accepted"
+          ? "ok"
+          : app.status === "rejected"
+            ? "err"
+            : "");
+      statusBadge.textContent = app.status;
+      head.appendChild(statusBadge);
+
+      const dateEl = document.createElement("span");
+      dateEl.className = "applicant-date";
+      dateEl.textContent = app.appliedAt
+        ? new Date(app.appliedAt).toLocaleDateString()
+        : "";
+      head.appendChild(dateEl);
+      el.appendChild(head);
+
+      if (app.applicationText) {
+        const txt = document.createElement("div");
+        txt.className = "applicant-text";
+        txt.textContent = app.applicationText;
+        el.appendChild(txt);
+      }
+
+      // Drips OSS Code Metrics + Wave stats
+      const mRow = document.createElement("div");
+      mRow.className = "metrics-row";
+      const cm = app.codeMetrics;
+      const addPill = (text, tone) => {
+        const p = document.createElement("span");
+        p.className = "metric-pill" + (tone ? " " + tone : "");
+        p.textContent = text;
+        mRow.appendChild(p);
+      };
+      if (cm?.ossScoreBin) {
+        addPill(`OSS: ${cm.ossScoreBin}`, metricTone(cm.ossScoreBin));
+      }
+      if (cm?.mergedPrsValue !== null && cm?.mergedPrsValue !== undefined) {
+        addPill(
+          `Merged PRs: ${cm.mergedPrsValue}`,
+          metricTone(cm.mergedPrsBin),
+        );
+      }
+      if (cm?.mergeRateValue !== null && cm?.mergeRateValue !== undefined) {
+        addPill(
+          `Merge Rate: ${cm.mergeRateValue}%`,
+          metricTone(cm.mergeRateBin),
+        );
+      }
+      if (app.applicant?.currentWaveIssuesResolved != null) {
+        addPill(`Wave resolved: ${app.applicant.currentWaveIssuesResolved}`, "");
+      }
+      if (app.applicant?.currentWaveSameOrgQuotaRemaining != null) {
+        addPill(
+          `Org quota left: ${app.applicant.currentWaveSameOrgQuotaRemaining}`,
+          "",
+        );
+      }
+      if (mRow.childElementCount > 0) el.appendChild(mRow);
+
+      const actRow = document.createElement("div");
+      actRow.className = "applicant-actions";
+
+      if (app.status === "pending" && !issue.assignedApplicant) {
+        const assignBtn = document.createElement("button");
+        assignBtn.type = "button";
+        assignBtn.className = "btn tiny ok-btn";
+        assignBtn.textContent = `Assign @${uname}`;
+        assignBtn.addEventListener("click", async () => {
+          if (
+            !window.confirm(
+              `Assign @${uname} to #${issue.gitHubIssueNumber}?`,
+            )
+          ) {
+            return;
+          }
+          assignBtn.disabled = true;
+          assignBtn.textContent = "Assigning…";
+          const r = await S.acceptApplication(programId, issue.id, app.id);
+          if (r.ok) {
+            setStatus(
+              `Assigned @${uname} to #${issue.gitHubIssueNumber}.`,
+              "ok",
+            );
+            mnt.applicantsByIssue.delete(issue.id);
+            await loadMaintainerRepos();
+          } else {
+            assignBtn.disabled = false;
+            assignBtn.textContent = `Assign @${uname}`;
+            setStatus(r.error || "Assign failed.", "err");
+          }
+        });
+        actRow.appendChild(assignBtn);
+
+        const rejectBtn = document.createElement("button");
+        rejectBtn.type = "button";
+        rejectBtn.className = "btn tiny danger-btn";
+        rejectBtn.textContent = "Reject";
+        rejectBtn.addEventListener("click", async () => {
+          if (!window.confirm(`Reject @${uname}'s application?`)) return;
+          rejectBtn.disabled = true;
+          const r = await S.rejectApplication(programId, issue.id, app.id);
+          if (r.ok) {
+            setStatus(`Rejected @${uname}.`, "ok");
+            mnt.applicantsByIssue.delete(issue.id);
+            const refreshed = await S.getIssueApplicants(programId, issue.id);
+            if (refreshed.ok) {
+              mnt.applicantsByIssue.set(issue.id, refreshed.applications || []);
+            }
+            renderMaintainerIssues();
+          } else {
+            rejectBtn.disabled = false;
+            setStatus(r.error || "Reject failed.", "err");
+          }
+        });
+        actRow.appendChild(rejectBtn);
+      } else if (app.status === "accepted") {
+        const unassignBtn = document.createElement("button");
+        unassignBtn.type = "button";
+        unassignBtn.className = "btn tiny danger-btn";
+        unassignBtn.textContent = "Unassign";
+        unassignBtn.addEventListener("click", async () => {
+          if (
+            !window.confirm(
+              `Unassign @${uname} from #${issue.gitHubIssueNumber}?`,
+            )
+          ) {
+            return;
+          }
+          unassignBtn.disabled = true;
+          const r = await S.unassignApplication(programId, issue.id, app.id);
+          if (r.ok) {
+            setStatus(`Unassigned @${uname}.`, "ok");
+            mnt.applicantsByIssue.delete(issue.id);
+            await loadMaintainerRepos();
+          } else {
+            unassignBtn.disabled = false;
+            setStatus(r.error || "Unassign failed.", "err");
+          }
+        });
+        actRow.appendChild(unassignBtn);
+      }
+
+      if (actRow.childElementCount > 0) el.appendChild(actRow);
+      return el;
+    }
+
+    // ---- Maintainer Bulk Add to Wave ---------------------------------------
+    function getFilteredBacklog() {
+      const q = (mntBacklogFilter?.value || "").trim().toLowerCase();
+      if (!q) return mnt.backlogIssues;
+      return mnt.backlogIssues.filter(
+        (i) =>
+          String(i.gitHubIssueNumber).includes(q) ||
+          (i.title || "").toLowerCase().includes(q),
+      );
+    }
+
+    function updateBulkAddEstimate() {
+      if (!mntBulkCount || !mntProjectedCost || !mntAddToWaveBtn) return;
+      const pastedNums = S.parseIssueNumbers(mntBulkNumbers?.value || "");
+      const checkedCount = mnt.selectedBacklogIds.size;
+      const checkedNums = new Set(
+        mnt.backlogIssues
+          .filter((i) => mnt.selectedBacklogIds.has(i.id))
+          .map((i) => Number(i.gitHubIssueNumber)),
+      );
+      const extraPasted = pastedNums.filter((n) => !checkedNums.has(n)).length;
+      const totalSelected = checkedCount + extraPasted;
+
+      const cplx = mntComplexity?.value || "medium";
+      const cost = totalSelected * S.complexityToPoints(cplx);
+      const repo = getSelectedMaintainerRepo();
+      const remaining =
+        repo?.pointsRemaining !== null && repo?.pointsRemaining !== undefined
+          ? Number(repo.pointsRemaining)
+          : null;
+
+      mntBulkCount.textContent = `${totalSelected} selected`;
+      mntProjectedCost.textContent = `${formatNum(cost)} pts`;
+      mntProjectedCost.classList.toggle(
+        "over",
+        remaining !== null && cost > remaining,
+      );
+      mntAddToWaveBtn.disabled = totalSelected === 0 || !mnt.selectedRepoId;
+      mntAddToWaveBtn.textContent =
+        totalSelected > 0
+          ? `Add ${totalSelected} Issue${totalSelected === 1 ? "" : "s"} to Wave`
+          : "Add Selected to Wave";
+    }
+
+    function renderBacklogList() {
+      if (!mntBacklogList) return;
+      mntBacklogList.textContent = "";
+      const list = getFilteredBacklog();
+      if (!list.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = mnt.backlogIssues.length
+          ? "No backlog issues match that filter."
+          : "No unadded open GitHub issues found in Drips for this repo. You can still paste issue #s above.";
+        mntBacklogList.appendChild(empty);
+        updateBulkAddEstimate();
+        return;
+      }
+
+      for (const issue of list) {
+        const row = document.createElement("label");
+        row.className = "backlog-row";
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = mnt.selectedBacklogIds.has(issue.id);
+        cb.addEventListener("change", () => {
+          if (cb.checked) mnt.selectedBacklogIds.add(issue.id);
+          else mnt.selectedBacklogIds.delete(issue.id);
+          updateBulkAddEstimate();
+        });
+
+        const main = document.createElement("div");
+        main.className = "backlog-main";
+
+        const title = document.createElement("div");
+        title.className = "backlog-title";
+        title.textContent = `#${issue.gitHubIssueNumber} ${issue.title}`;
+        main.appendChild(title);
+
+        if (issue.labels?.length) {
+          const meta = document.createElement("div");
+          meta.className = "backlog-meta";
+          meta.textContent = issue.labels.join(" · ");
+          main.appendChild(meta);
+        }
+
+        row.append(cb, main);
+        mntBacklogList.appendChild(row);
+      }
+      updateBulkAddEstimate();
+    }
+
+    mntBacklogFilter?.addEventListener("input", renderBacklogList);
+    mntBulkNumbers?.addEventListener("input", updateBulkAddEstimate);
+    mntComplexity?.addEventListener("change", updateBulkAddEstimate);
+
+    $("mntSelectAllBtn")?.addEventListener("click", () => {
+      const visible = getFilteredBacklog();
+      const allChecked =
+        visible.length > 0 &&
+        visible.every((i) => mnt.selectedBacklogIds.has(i.id));
+      visible.forEach((i) => {
+        if (allChecked) mnt.selectedBacklogIds.delete(i.id);
+        else mnt.selectedBacklogIds.add(i.id);
+      });
+      renderBacklogList();
+    });
+
+    mntAddToWaveBtn?.addEventListener("click", async () => {
+      if (!mnt.selectedRepoId) return;
+      const directIssues = mnt.backlogIssues.filter((i) =>
+        mnt.selectedBacklogIds.has(i.id),
+      );
+      const issueNumbers = S.parseIssueNumbers(mntBulkNumbers?.value || "");
+      const complexity = mntComplexity?.value || "medium";
+
+      if (!directIssues.length && !issueNumbers.length) return;
+
+      mntAddToWaveBtn.disabled = true;
+      setStatus("Adding issues to Wave…", "info");
+      await resolveProgram();
+
+      const res = await S.addIssuesToWave({
+        programId,
+        repoId: mnt.selectedRepoId,
+        issues: directIssues,
+        issueNumbers,
+        complexity,
+      });
+
+      if (!res.ok) {
+        mntAddToWaveBtn.disabled = false;
+        return setStatus(res.error || "Failed to add issues to Wave.", "err");
+      }
+
+      const s = res.summary || {};
+      setStatus(
+        `Added ${s.added || 0} issue(s) to Wave (${s.skipped || 0} skipped, ${s.failed || 0} failed).`,
+        s.failed ? "err" : "ok",
+      );
+
+      const addReport = $("mntAddReport");
+      const addList = $("mntAddReportList");
+      if (addReport && addList) {
+        addReport.classList.remove("hidden");
+        addList.textContent = "";
+        for (const it of res.items || []) {
+          const row = document.createElement("div");
+          row.className = "report-row";
+          const top = document.createElement("div");
+          top.className = "report-row-top";
+          const tag = document.createElement("span");
+          tag.className = `st-tag ${it.status || ""}`;
+          tag.textContent = statusTagLabel(it.status);
+          const lbl = document.createElement("span");
+          lbl.className = "report-link";
+          lbl.textContent = `#${it.issueNumber ?? "?"} ${it.title || ""}`.trim();
+          top.append(tag, lbl);
+          if (it.points) {
+            const pts = document.createElement("span");
+            pts.className = "pts-tag";
+            pts.textContent = `${it.points} pts`;
+            top.appendChild(pts);
+          }
+          row.appendChild(top);
+          if (it.reason) {
+            const rsn = document.createElement("div");
+            rsn.className = "report-reason";
+            rsn.textContent = it.reason;
+            row.appendChild(rsn);
+          }
+          addList.appendChild(row);
+        }
+      }
+
+      if (mntBulkNumbers) mntBulkNumbers.value = "";
+      mnt.selectedBacklogIds.clear();
+      await loadMaintainerRepos();
+    });
+
+    $("mntClearAddReport")?.addEventListener("click", () => {
+      $("mntAddReport")?.classList.add("hidden");
+    });
+
     setInterval(() => {
       renderAuto();
       if (quota) renderQuota();
-    }, 15000);
+    }, 20000);
 
     initPage();
   }

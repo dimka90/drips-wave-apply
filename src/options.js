@@ -44,6 +44,7 @@
     $("scope").value = auto.scope;
     $("interval").value = String(auto.intervalMinutes);
     $("maxPerScan").value = auto.maxPerScan;
+    $("maxPerRepo").value = auto.maxPerRepo || settings.maxPerRepo || 4;
     $("programSlug").value = auto.programSlug || "stellar";
     $("programIdLabel").textContent =
       "Program id: " + (auto.programId || "not resolved");
@@ -54,12 +55,14 @@
   }
 
   async function persist() {
-    await S.saveSettings({ message: $("message").value });
+    const cap = Math.max(1, Math.min(20, Number($("maxPerRepo").value) || 4));
+    await S.saveSettings({ message: $("message").value, maxPerRepo: cap });
     await S.saveAutoSettings({
       enabled: $("enabled").checked,
       scope: $("scope").value,
       intervalMinutes: Number($("interval").value) || 5,
       maxPerScan: Math.max(1, Math.min(200, Number($("maxPerScan").value) || 20)),
+      maxPerRepo: cap,
       programSlug: $("programSlug").value.trim() || "stellar",
     });
     auto = await S.getAutoSettings();
@@ -71,6 +74,7 @@
     "scope",
     "interval",
     "maxPerScan",
+    "maxPerRepo",
     "programSlug",
     "message",
   ].forEach((id) => {
@@ -204,27 +208,22 @@
   });
 
   $("repoAddPaste").addEventListener("click", async () => {
-    const parsed = S.parseRepoInput($("repoPaste").value);
-    if (!parsed) {
-      setMsg("Could not parse that URL. Use owner/repo or a GitHub URL.", true);
+    const raw = $("repoPaste").value.trim();
+    if (!raw) {
+      setMsg("Paste a GitHub repo URL or owner/repo.", true);
       return;
     }
     if (!auto.programId) {
       setMsg("Resolve the Wave program first.", true);
       return;
     }
-    const r = await S.searchRepos(auto.programId, parsed.name);
-    if (!r.ok) return setMsg("Search failed: " + r.error, true);
-    const match = r.repos.find(
-      (x) => x.fullName.toLowerCase() === parsed.fullName,
-    );
-    if (!match) {
-      setMsg(`${parsed.fullName} is not an approved repo in this Wave.`, true);
-      return;
+    const r = await S.resolveRepo(auto.programId, raw);
+    if (!r.ok || !r.repo) {
+      return setMsg(r.error || "Repo not found in approved repos for this Wave.", true);
     }
-    addFavorite(match);
+    await addFavorite(r.repo);
     $("repoPaste").value = "";
-    setMsg(`Added ${match.fullName}.`);
+    setMsg(`Added ${r.repo.fullName}.`);
   });
 
   // ---- scan + log ----------------------------------------------------------
@@ -281,11 +280,9 @@
       text.className = "log-text";
       if (e.issueId) {
         const link = document.createElement("a");
-        link.href = `https://www.drips.network/wave/${
-          auto.programSlug || "stellar"
-        }/issues/${e.issueId}`;
+        link.href = S.buildIssueUrl(e.issueId, "contributors");
         link.target = "_blank";
-        link.rel = "noopener";
+        link.rel = "noopener noreferrer";
         link.textContent = e.title || e.issueId.slice(0, 8);
         text.appendChild(link);
         text.appendChild(document.createTextNode(` — ${e.repo || ""}`));

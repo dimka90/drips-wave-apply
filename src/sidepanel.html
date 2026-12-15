@@ -3,81 +3,281 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Drips Wave Apply — Sidebar</title>
+    <title>Drips Wave — Contributor &amp; Maintainer</title>
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
     <header class="head">
-      <span class="dot"></span>
-      <h1>Drips Wave Apply</h1>
-      <button class="icon-btn" id="autoSettings" title="Settings">⚙</button>
+      <div class="head-top">
+        <span class="dot"></span>
+        <h1>Drips Wave</h1>
+        <button class="icon-btn" id="autoSettings" title="Settings &amp; Favorites">⚙</button>
+      </div>
+      <nav class="tabs" role="tablist" aria-label="Workspace role">
+        <button type="button" class="tab active" id="tabContributor" role="tab" aria-selected="true" data-tab="contributor">
+          Contributor
+        </button>
+        <button type="button" class="tab" id="tabMaintainer" role="tab" aria-selected="false" data-tab="maintainer">
+          Maintainer
+        </button>
+      </nav>
     </header>
 
     <main class="body">
-      <section class="ctx">
-        <div class="ctx-line" id="ctxTitle">Open a Drips Wave issue…</div>
-        <div class="ctx-sub" id="ctxSub"></div>
-      </section>
+      <div class="status" id="status" role="status" aria-live="polite"></div>
 
-      <section class="card">
-        <div class="card-head">
-          <strong>Application limit</strong>
-          <button class="link" id="quotaRefresh">refresh</button>
-        </div>
-        <div class="quota-nums">
-          <span><strong id="quotaUsed">—</strong> / <strong id="quotaLimit">—</strong> used</span>
-          <span id="quotaRemaining">—</span>
-        </div>
-        <div class="quota-track"><div class="quota-bar" id="quotaBar"></div></div>
-        <div class="quota-note" id="quotaNote">Loading…</div>
-        <div class="quota-list" id="quotaList"></div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <strong>Auto-apply</strong>
-          <button class="link" id="autoToggle">Enable</button>
-        </div>
-        <div class="auto-line">
-          <span class="auto-dot" id="autoDot"></span>
-          <span id="autoTitle">Auto-apply: Off</span>
-        </div>
-        <div class="auto-sub" id="autoSub">Loading…</div>
-        <div class="row">
-          <button class="btn" id="autoScan">Scan now</button>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <strong>Apply manually</strong>
-        </div>
-        <label class="lbl" for="message">Application message</label>
-        <textarea id="message" spellcheck="false"></textarea>
-        <div class="row">
-          <button class="btn primary" id="applyBtn" disabled>Apply to this issue</button>
-        </div>
-        <div class="row">
-          <button class="btn" id="saveBtn">Save as default</button>
-          <button class="btn" id="openBtn">Open issue</button>
-        </div>
-      </section>
-
-      <div class="status" id="status"></div>
-
-      <section class="card">
-        <div class="card-head">
-          <strong>History</strong>
-          <button class="link" id="historyBtn">show</button>
-        </div>
-        <div class="history hidden" id="historyPanel">
-          <div class="history-head">
-            <span>Recent applications</span>
-            <button class="link" id="clearHistory">clear</button>
+      <!-- ===================== CONTRIBUTOR VIEW ===================== -->
+      <div id="viewContributor" class="view">
+        <!-- Hero: Targeted Repo + Issue # Apply -->
+        <section class="card card-hero">
+          <div class="card-head">
+            <strong>Targeted Apply (Repo + Issue #s)</strong>
+            <span class="pill" id="parsedCountPill">0 issues</span>
           </div>
-          <div class="history-list" id="historyList"></div>
+
+          <label class="lbl" for="targetRepo">Repository</label>
+          <input
+            type="text"
+            id="targetRepo"
+            class="inp"
+            placeholder="owner/repo or https://github.com/owner/repo"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div class="fav-chips" id="favChips"></div>
+
+          <div class="split-row">
+            <div class="split-main">
+              <label class="lbl" for="targetIssues">Issue numbers</label>
+              <input
+                type="text"
+                id="targetIssues"
+                class="inp"
+                placeholder="e.g. 200, 300, 400 or 1254-1257"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </div>
+            <div class="split-side">
+              <label class="lbl" for="targetMaxPerRepo">Cap / repo</label>
+              <input
+                type="number"
+                id="targetMaxPerRepo"
+                class="inp"
+                min="1"
+                max="20"
+                step="1"
+                value="4"
+                title="Max pending applications allowed per repo (Drips default is 4)"
+              />
+            </div>
+          </div>
+
+          <div class="lbl-row">
+            <label class="lbl" for="message">Application message</label>
+            <span class="char-hint" id="msgCharHint">0 chars</span>
+          </div>
+          <textarea id="message" spellcheck="false" placeholder="Write your application note (min 10 chars)..."></textarea>
+
+          <div class="row">
+            <button type="button" class="btn" id="targetPreviewBtn">Preview</button>
+            <button type="button" class="btn primary" id="targetApplyBtn">Apply Issues</button>
+            <button type="button" class="btn ghost-btn" id="saveBtn" title="Save message as default">Save</button>
+          </div>
+
+          <!-- Live Report Card -->
+          <div class="report hidden" id="reportCard">
+            <div class="report-head">
+              <div class="report-title-wrap">
+                <strong id="reportRepoTitle">Report</strong>
+                <span class="report-sub" id="reportRepoMeta"></span>
+              </div>
+              <div class="report-actions">
+                <button type="button" class="link" id="copyReportBtn">Copy summary</button>
+                <button type="button" class="link muted-link" id="clearReportBtn">Clear</button>
+              </div>
+            </div>
+            <div class="report-badges" id="reportBadges"></div>
+            <div class="report-list" id="reportList"></div>
+          </div>
+        </section>
+
+        <!-- Current Drips Page Quick Apply -->
+        <section class="card">
+          <div class="card-head">
+            <strong>Current Drips Page</strong>
+            <button type="button" class="link" id="openBtn">Refresh tab</button>
+          </div>
+          <div class="ctx-line" id="ctxTitle">Open a Drips Wave issue…</div>
+          <div class="ctx-sub" id="ctxSub"></div>
+          <div class="row">
+            <button type="button" class="btn" id="applyBtn" disabled>Apply to current page issue</button>
+          </div>
+        </section>
+
+        <!-- Quota & Active Applications -->
+        <section class="card">
+          <div class="card-head">
+            <strong>Application Limit</strong>
+            <button type="button" class="link" id="quotaRefresh">Refresh</button>
+          </div>
+          <div class="quota-nums">
+            <span><strong id="quotaUsed">—</strong> / <strong id="quotaLimit">—</strong> used</span>
+            <span id="quotaRemaining">—</span>
+          </div>
+          <div class="quota-track"><div class="quota-bar" id="quotaBar"></div></div>
+          <div class="quota-note" id="quotaNote">Loading…</div>
+          <div class="repo-cap-summary" id="repoCapSummary"></div>
+          <div class="quota-list" id="quotaList"></div>
+        </section>
+
+        <!-- Auto-apply -->
+        <section class="card">
+          <div class="card-head">
+            <strong>Auto-Apply Scanner</strong>
+            <button type="button" class="link" id="autoToggle">Enable</button>
+          </div>
+          <div class="auto-line">
+            <span class="auto-dot" id="autoDot"></span>
+            <span id="autoTitle">Auto-apply: Off</span>
+          </div>
+          <div class="auto-sub" id="autoSub">Loading…</div>
+          <div class="row">
+            <button type="button" class="btn" id="autoScan">Scan now</button>
+          </div>
+        </section>
+
+        <!-- History -->
+        <section class="card">
+          <div class="card-head">
+            <strong>History</strong>
+            <button type="button" class="link" id="historyBtn">Show</button>
+          </div>
+          <div class="history hidden" id="historyPanel">
+            <div class="history-head">
+              <span>Recent applications</span>
+              <button type="button" class="link" id="clearHistory">Clear</button>
+            </div>
+            <div class="history-list" id="historyList"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ===================== MAINTAINER VIEW ===================== -->
+      <div id="viewMaintainer" class="view hidden">
+        <!-- 1. Maintainer Repo Selector & Wave Points Budget -->
+        <section class="card card-hero">
+          <div class="card-head">
+            <strong>Your Approved Wave Repos</strong>
+            <button type="button" class="link" id="mntRefreshBtn">Refresh</button>
+          </div>
+          <select id="mntRepoSelect" class="inp select-inp">
+            <option value="">Loading your approved repos…</option>
+          </select>
+
+          <div id="mntBudgetBox" class="budget-box hidden">
+            <div class="quota-nums">
+              <span>
+                <strong id="mntPointsRemaining">—</strong> pts left
+              </span>
+              <span class="muted-meta" id="mntPointsFrac">— / — used</span>
+            </div>
+            <div class="quota-track">
+              <div class="quota-bar" id="mntBudgetBar"></div>
+            </div>
+            <div class="budget-meta">
+              <span id="mntIssueCount">— open issues</span>
+              <span id="mntOrgPoints">Org left: —</span>
+            </div>
+          </div>
+          <div id="mntRepoEmpty" class="empty hidden"></div>
+        </section>
+
+        <!-- 2. Maintainer Sub-navigation -->
+        <div class="subtabs" id="mntSubtabs">
+          <button type="button" class="subtab active" data-mnt-mode="pending">
+            Pending Review
+          </button>
+          <button type="button" class="subtab" data-mnt-mode="open">
+            All Open
+          </button>
+          <button type="button" class="subtab" data-mnt-mode="backlog">
+            Bulk Add to Wave
+          </button>
         </div>
-      </section>
+
+        <!-- 2A. Pending Review / All Open Issues + Inline Applicant Triage -->
+        <section class="card" id="mntIssuesCard">
+          <div class="card-head">
+            <strong id="mntIssuesTitle">Issues waiting for review</strong>
+            <span class="pill" id="mntIssuesCount">0</span>
+          </div>
+          <div id="mntIssuesList" class="mnt-list">
+            <div class="empty">Select a repository above to load issues.</div>
+          </div>
+        </section>
+
+        <!-- 2B. Bulk Add Issues to Wave -->
+        <section class="card hidden" id="mntBulkCard">
+          <div class="card-head">
+            <strong>Bulk Add Issues to Wave</strong>
+            <span class="pill" id="mntBulkCount">0 selected</span>
+          </div>
+
+          <label class="lbl" for="mntBulkNumbers">Paste issue numbers (optional)</label>
+          <input
+            type="text"
+            id="mntBulkNumbers"
+            class="inp"
+            placeholder="e.g. 42, 43, 50-55"
+            autocomplete="off"
+            spellcheck="false"
+          />
+
+          <div class="split-row">
+            <div class="split-main">
+              <label class="lbl" for="mntComplexity">Complexity / Points</label>
+              <select id="mntComplexity" class="inp select-inp">
+                <option value="small">Trivial — 100 pts</option>
+                <option value="medium" selected>Medium — 150 pts</option>
+                <option value="large">High — 200 pts</option>
+              </select>
+            </div>
+            <div class="split-side cost-col">
+              <label class="lbl">Est. cost</label>
+              <div class="cost-box" id="mntProjectedCost">0 pts</div>
+            </div>
+          </div>
+
+          <div class="backlog-toolbar">
+            <input
+              type="search"
+              id="mntBacklogFilter"
+              class="inp inp-sm"
+              placeholder="Filter backlog issues…"
+            />
+            <button type="button" class="btn tiny" id="mntSelectAllBtn">Select all</button>
+          </div>
+
+          <div id="mntBacklogList" class="backlog-list">
+            <div class="empty">Loading eligible backlog issues…</div>
+          </div>
+
+          <div class="row">
+            <button type="button" class="btn primary" id="mntAddToWaveBtn" disabled>
+              Add Selected to Wave
+            </button>
+          </div>
+
+          <div class="report hidden" id="mntAddReport">
+            <div class="report-head">
+              <strong id="mntAddReportTitle">Wave Add Results</strong>
+              <button type="button" class="link muted-link" id="mntClearAddReport">Clear</button>
+            </div>
+            <div class="report-list" id="mntAddReportList"></div>
+          </div>
+        </section>
+      </div>
     </main>
 
     <script src="lib.js"></script>

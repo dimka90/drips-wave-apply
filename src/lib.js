@@ -1,5 +1,5 @@
 // Shared helpers for the extension. Loaded before content.js (content script),
-// by the popup, by the options page, and importScripts()'d by the worker.
+// by the popup, by the side panel, by the options page, and importScripts()'d by the worker.
 
 (function () {
   const root = typeof globalThis !== "undefined" ? globalThis : self;
@@ -9,6 +9,7 @@
     intervalMinutes: 5,
     scope: "all", // "all" | "favorites"
     maxPerScan: 20,
+    maxPerRepo: 4,
     programSlug: "stellar",
     programId: "fdc01c95-806f-4b6a-998b-a6ed37e0d81b",
     favorites: [], // [{ repoId, fullName, name, url, addedAt }]
@@ -20,24 +21,32 @@
   const DEFAULTS = {
     message: "Hello maintainer, please can I take this?",
     bulkDelayMs: 400,
+    maxPerRepo: 4,
     autoApply: AUTO_DEFAULTS,
   };
 
   const UUID_RE =
     /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
-  // Matches the Drips Wave issues URL, capturing the optional issue id.
-  //   /wave/<program>/issues              -> list view
-  //   /wave/<program>/issues/<issue-uuid> -> detail view
+  // Matches Drips Wave issues URLs:
+  //   /wave/contributors/issues               -> contributor list view
+  //   /wave/contributors/issues/<issue-uuid>  -> contributor detail view
+  //   /wave/maintainers/issues                -> maintainer list view
+  //   /wave/maintainers/issues/<issue-uuid>   -> maintainer detail view
+  //   /wave/<program>/issues[/<issue-uuid>]   -> program-scoped view
   const ISSUES_URL_RE = /^\/wave\/([^/]+)\/issues(?:\/([0-9a-f-]{36}))?/i;
+  const ROLE_SEGMENTS = new Set(["contributors", "maintainers"]);
 
   function parseWaveContext(url) {
     try {
       const u = new URL(url);
       const m = u.pathname.match(ISSUES_URL_RE);
       if (!m) return null;
+      const seg = m[1].toLowerCase();
+      const isRoleView = ROLE_SEGMENTS.has(seg);
       return {
-        programSlug: m[1],
+        programSlug: isRoleView ? null : m[1],
+        viewRole: isRoleView ? seg : "contributors",
         issueId: m[2] ? m[2].toLowerCase() : null,
         isIssuesPage: true,
         isIssueDetail: Boolean(m[2]),
@@ -45,6 +54,11 @@
     } catch (e) {
       return null;
     }
+  }
+
+  function buildIssueUrl(issueId, role = "contributors") {
+    const seg = role === "maintainers" ? "maintainers" : "contributors";
+    return `https://www.drips.network/wave/${seg}/issues/${issueId}`;
   }
 
   function isUuid(value) {
@@ -68,25 +82,162 @@
     return "https://wave-api.drips.network/api";
   }
 
-  // Accepts: https://github.com/owner/repo(.git), github.com/owner/repo,
-  // git@github.com:owner/repo.git, or owner/repo.
+  // Accepts:
+  //   https://github.com/owner/repo(.git)
+  //   https://github.com/owner/repo/issues/123
+  //   github.com/owner/repo
+  //   git@github.com:owner/repo.git
+  //   owner/repo
   function parseRepoInput(input) {
     if (!input) return null;
     const text = String(input).trim();
     let m = text.match(
-      /(?:https?:\/\/)?(?:www\.)?github\.com[/:]([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/i,
+      /(?:https?:\/\/)?(?:www\.)?github\.com[/:]([^/\s]+)\/([^/\s#?]+?)(?:\.git)?(?:\/(?:issues|pulls|tree|blob)(?:\/.*)?)?\/?$/i,
     );
-    if (!m) m = text.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+    if (!m) m = text.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/?$/);
     if (!m) return null;
     const owner = m[1].replace(/^git@/i, "");
     const repo = m[2].replace(/\.git$/i, "");
     if (!owner || !repo) return null;
     return {
       fullName: `${owner}/${repo}`.toLowerCase(),
+      displayFullName: `${owner}/${repo}`,
       name: repo.toLowerCase(),
       url: `https://github.com/${owner}/${repo}`,
       owner,
     };
+  }
+
+  // Extracts the first GitHub owner/repo found inside a block of pasted issue URLs.
+  function extractRepoFromText(input) {
+    if (!input) return null;
+    const m = String(input).match(
+      /(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/\d+/i,
+    );
+    if (!m) return null;
+    return parseRepoInput(`${m[1]}/${m[2]}`);
+  }
+
+  // Parses GitHub issue numbers from free-form input:
+  //   "200, 300, 400"
+  //   "#1254 #1255 #1256"
+  //   "1254-1257, 1260"
+  //   "https://github.com/owner/repo/issues/200\nhttps://github.com/owner/repo/issues/300"
+  // Returns deduplicated sorted-by-appearance positive integers (max 100 items, max range span 50).
+  function parseIssueNumbers(input, { maxCount = 100, maxRangeSpan = 50 } = {}) {
+    if (!input) return [];
+    const raw = String(input);
+    const seen = new Set();
+    const out = [];
+
+    const pushNum = (n) => {
+      if (!Number.isInteger(n) || n <= 0 || n > 10000000) return;
+      if (seen.has(n) || out.length >= maxCount) return;
+      seen.add(n);
+      out.push(n);
+    };
+
+    // First pull numbers from any pasted GitHub issue URLs and strip the URLs
+    const stripped = raw.replace(
+      /(?:https?:\/\/)?(?:www\.)?github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/(\d+)[^\s,;]*/gi,
+      (_, numStr) => {
+        pushNum(Number(numStr));
+        return " ";
+      },
+    );
+
+    // Split remaining tokens by comma, whitespace, or semicolon
+    const tokens = stripped.split(/[\s,;]+/).filter(Boolean);
+    for (const token of tokens) {
+      const rangeMatch = token.match(/^#?(\d+)\s*(?:-|\.\.)\s*#?(\d+)$/);
+      if (rangeMatch) {
+        const a = Number(rangeMatch[1]);
+        const b = Number(rangeMatch[2]);
+        const start = Math.min(a, b);
+        const end = Math.min(Math.max(a, b), start + maxRangeSpan - 1);
+        for (let n = start; n <= end; n++) {
+          pushNum(n);
+        }
+        continue;
+      }
+      const singleMatch = token.match(/^#?(\d+)$/);
+      if (singleMatch) {
+        pushNum(Number(singleMatch[1]));
+      }
+    }
+
+    return out;
+  }
+
+  function complexityToPoints(complexity) {
+    switch (String(complexity || "").toLowerCase()) {
+      case "small":
+      case "trivial":
+        return 100;
+      case "medium":
+        return 150;
+      case "large":
+      case "high":
+        return 200;
+      default:
+        return 100;
+    }
+  }
+
+  function complexityLabel(complexity) {
+    switch (String(complexity || "").toLowerCase()) {
+      case "small":
+        return "Trivial";
+      case "medium":
+        return "Medium";
+      case "large":
+        return "High";
+      default:
+        return complexity ? String(complexity) : "Unset";
+    }
+  }
+
+  function formatApplyReportText(report) {
+    if (!report) return "";
+    const repoName = report.repo?.fullName || report.repoInput || "Unknown repo";
+    const modeLabel = report.dryRun ? "Preview" : "Apply Report";
+    const s = report.summary || {};
+    const lines = [
+      `Drips Wave ${modeLabel} — ${repoName}`,
+      `Summary: ${
+        report.dryRun
+          ? `${s.ready || 0} ready`
+          : `${s.applied || 0} applied`
+      }, ${s.skipped || 0} skipped, ${s.failed || 0} failed` +
+        (report.quotaAfter
+          ? ` | Quota: ${report.quotaAfter.used}/${report.quotaAfter.limit} (${report.quotaAfter.remaining} left)`
+          : ""),
+      "",
+    ];
+
+    const tagMap = {
+      applied: "APPLIED",
+      ready: "READY",
+      already_applied: "ALREADY APPLIED",
+      already_assigned: "ASSIGNED",
+      closed: "CLOSED",
+      has_pr: "HAS PR",
+      not_found: "NOT FOUND",
+      repo_cap_reached: "REPO CAP",
+      quota_full: "QUOTA FULL",
+      failed: "FAILED",
+    };
+
+    for (const item of report.items || []) {
+      const tag = tagMap[item.status] || String(item.status || "").toUpperCase();
+      const pts = item.points ? ` [${item.points} pts]` : "";
+      const title = item.title ? ` — ${item.title}` : "";
+      const reason = item.reason ? ` (${item.reason})` : "";
+      const url = item.issueId ? ` — ${buildIssueUrl(item.issueId)}` : "";
+      lines.push(`[${tag}] #${item.issueNumber}${title}${pts}${reason}${url}`);
+    }
+
+    return lines.join("\n").trim();
   }
 
   function getSettings() {
@@ -152,6 +303,12 @@
     });
   }
 
+  function setLocal(partial) {
+    return new Promise((resolve) => {
+      chrome.storage.local.set(partial, () => resolve());
+    });
+  }
+
   async function getAutoLog() {
     const log = await getLocal("autoLog", []);
     return Array.isArray(log) ? log : [];
@@ -160,15 +317,11 @@
   async function pushAutoLog(entry) {
     const log = await getAutoLog();
     log.unshift({ ...entry, at: Date.now() });
-    await new Promise((resolve) =>
-      chrome.storage.local.set({ autoLog: log.slice(0, 300) }, resolve),
-    );
+    await setLocal({ autoLog: log.slice(0, 300) });
   }
 
   async function clearAutoLog() {
-    await new Promise((resolve) =>
-      chrome.storage.local.set({ autoLog: [] }, resolve),
-    );
+    await setLocal({ autoLog: [] });
   }
 
   async function getAutoQuota() {
@@ -177,9 +330,16 @@
   }
 
   async function setAutoQuota(quota) {
-    await new Promise((resolve) =>
-      chrome.storage.local.set({ autoQuota: quota }, resolve),
-    );
+    await setLocal({ autoQuota: quota });
+  }
+
+  async function getLastTargetedReport() {
+    const r = await getLocal("lastTargetedReport", null);
+    return r && typeof r === "object" ? r : null;
+  }
+
+  async function setLastTargetedReport(report) {
+    await setLocal({ lastTargetedReport: report });
   }
 
   async function getAutoApplied() {
@@ -196,9 +356,7 @@
     const ids = await getAutoApplied();
     if (ids.includes(issueId)) return;
     ids.unshift(issueId);
-    await new Promise((resolve) =>
-      chrome.storage.local.set({ autoApplied: ids.slice(0, 5000) }, resolve),
-    );
+    await setLocal({ autoApplied: ids.slice(0, 5000) });
   }
 
   function callWorker(type, payload = {}) {
@@ -216,8 +374,7 @@
     });
   }
 
-  // POST an application for a single issue. Uses the user's logged-in cookies
-  // via the background worker so CORS/host permissions are handled centrally.
+  // ---- Contributor worker calls --------------------------------------------
   function applyToIssue(issueId, message, programId) {
     return callWorker("APPLY", { issueId, message, programId });
   }
@@ -232,6 +389,14 @@
 
   function searchRepos(programId, query) {
     return callWorker("SEARCH_REPOS", { programId, query });
+  }
+
+  function resolveRepo(programId, repoInput) {
+    return callWorker("RESOLVE_REPO", { programId, repoInput });
+  }
+
+  function applyTargetedIssues(payload) {
+    return callWorker("TARGETED_APPLY", payload);
   }
 
   function scanNow() {
@@ -258,15 +423,58 @@
     return callWorker("OPEN_SIDEBAR", { windowId });
   }
 
+  // ---- Maintainer worker calls ---------------------------------------------
+  function getMaintainerRepos(programId) {
+    return callWorker("MAINTAINER_REPOS", { programId });
+  }
+
+  function getMaintainerRepoIssues(programId, repoId, mode = "pending") {
+    return callWorker("MAINTAINER_ISSUES", { programId, repoId, mode });
+  }
+
+  function getIssueApplicants(programId, issueId) {
+    return callWorker("ISSUE_APPLICANTS", { programId, issueId });
+  }
+
+  function acceptApplication(programId, issueId, applicationId) {
+    return callWorker("ACCEPT_APPLICATION", { programId, issueId, applicationId });
+  }
+
+  function rejectApplication(programId, issueId, applicationId) {
+    return callWorker("REJECT_APPLICATION", { programId, issueId, applicationId });
+  }
+
+  function unassignApplication(programId, issueId, applicationId) {
+    return callWorker("UNASSIGN_APPLICATION", { programId, issueId, applicationId });
+  }
+
+  function addIssuesToWave(payload) {
+    return callWorker("ADD_ISSUES_TO_WAVE", payload);
+  }
+
+  function updateIssueComplexity(programId, issueId, complexity) {
+    return callWorker("UPDATE_COMPLEXITY", { programId, issueId, complexity });
+  }
+
+  function removeIssueFromWave(programId, issueId) {
+    return callWorker("REMOVE_ISSUE_FROM_WAVE", { programId, issueId });
+  }
+
   const DripsShared = {
     DEFAULTS,
     AUTO_DEFAULTS,
     UUID_RE,
     parseWaveContext,
+    buildIssueUrl,
     isUuid,
     normalizeIssueId,
     extractIssueId,
     parseRepoInput,
+    extractRepoFromText,
+    parseIssueNumbers,
+    complexityToPoints,
+    complexityLabel,
+    formatApplyReportText,
     apiBase,
     getSettings,
     getAutoSettings,
@@ -274,11 +482,15 @@
     saveAutoSettings,
     getHistory,
     pushHistory,
+    getLocal,
+    setLocal,
     getAutoLog,
     pushAutoLog,
     clearAutoLog,
     getAutoQuota,
     setAutoQuota,
+    getLastTargetedReport,
+    setLastTargetedReport,
     getAutoApplied,
     isAutoApplied,
     markAutoApplied,
@@ -287,12 +499,23 @@
     resolveProgramId,
     fetchApplierCount,
     searchRepos,
+    resolveRepo,
+    applyTargetedIssues,
     scanNow,
     getAutoStatus,
     getQuota,
     getQuotaDetails,
     withdrawApplication,
     openSidebar,
+    getMaintainerRepos,
+    getMaintainerRepoIssues,
+    getIssueApplicants,
+    acceptApplication,
+    rejectApplication,
+    unassignApplication,
+    addIssuesToWave,
+    updateIssueComplexity,
+    removeIssueFromWave,
   };
 
   root.DripsShared = DripsShared;

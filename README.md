@@ -1,65 +1,48 @@
 # Drips Wave Apply
 
-Chrome MV3 extension for applying to [Drips Wave](https://www.drips.network/wave) issues using your existing logged-in Drips session.
+Chrome MV3 extension for **Contributors and Maintainers** on [Drips Wave](https://www.drips.network/wave) — using your existing logged-in Drips session (no separate API keys or backend required).
 
 ## Features
 
-- Manual apply from an issue page (floating panel) or the popup/sidebar
-- Bulk apply on Drips issue lists (row checkboxes/select all)
-- Auto-apply scanner (configurable interval, message, scope, max per scan)
-- Live application quota check (Drips limit, e.g. 15 slots); auto-apply stops at limit and resumes when a slot frees
-- Sidebar view with quota status, active applications, and withdraw action
-- Favorite repos (search or paste GitHub URL / `owner/repo`)
-- Local application history and auto-apply activity log
+### Contributor Workspace
+- **Targeted Apply (Repo + Issue #s):** Paste any approved repo (`owner/repo` or GitHub URL) and specific issue numbers (`200, 300, 400`, `#1254-1257`, or pasted GitHub issue URLs).
+  - **Preview before applying:** Resolves each issue number to its live Drips issue, showing title, points, and whether it's open, already applied, assigned, or closed.
+  - **Per-repo cap & global quota:** Automatically enforces Drips's per-repo limit (default 4 pending applications per repo) and global application limit (e.g. 15 slots).
+  - **Live Report Card + 1-click Copy Summary:** Shows Applied / Skipped / Failed status per issue with clickable Drips links, points badges, and a copyable summary (persisted across sidebar reopens).
+- **Live Quota & Active Applications:** Track global slots, per-repo pending counts, and withdraw applications in one click.
+- **Auto-Apply Scanner:** Scheduled quota-aware scanner with direct `repoId` querying for Favorite repos and automatic per-repo cap enforcement.
+- **Issue-Page Panel & List Checkboxes:** Floating apply panel on Drips issue detail pages and row checkboxes for bulk apply on list views.
+
+### Maintainer Workspace
+- **Repo & Wave Points Budget Overview:** View all your approved Wave repos, remaining Wave points budget (`used / budget`), org points remaining, and open Wave issue counts.
+- **Applicant Triage & Quick-Assign:** Expand any open issue in the Side Panel to review incoming applicants along with live **Drips OSS Code Metrics** (OSS Activity Score, Merged PRs, PR Merge Rate), and **Assign**, **Reject**, or **Unassign** directly without opening every issue tab.
+- **Inline Complexity Editing:** Switch any open Wave issue between `Trivial (100 pts)`, `Medium (150 pts)`, and `High (200 pts)` or remove unassigned issues from the Wave.
+- **Bulk Add Issues to Wave:** Check multiple synced backlog GitHub issues — or paste issue numbers (`42, 43, 50-55`) — pick a complexity level, preview projected points cost against your remaining budget, and add them to the Wave in one batch.
 
 ## Install (unpacked)
 
 1. Open `chrome://extensions`
 2. Enable **Developer mode**
 3. Click **Load unpacked**
-4. Select this project folder
+4. Select this `drips-wave-apply` folder
 
 After code changes, click **Reload** on the extension card and refresh open Drips tabs.
 
-## Usage
+## Testing
 
-- **Issue page:** open a Drips Wave issue and use the Drips Apply panel.
-- **Popup:** click the extension icon to apply to the current issue, save your message, or open the sidebar.
-- **Sidebar:** shows application quota, active applications (with Withdraw), auto-apply controls, and history.
-- **Settings:** configure auto-apply, scan scope, favorites, and message template.
-
-## Auto-apply behavior
-
-- Scans open issues with no applications and no linked PR.
-- Respects Drips application quota (`used/limit/remaining`) before and during scans.
-- When quota is full, scanning pauses; a periodic quota check resumes scans after a slot is freed (e.g. withdrawal/assignment changes).
-- Dedupes issues it has already auto-applied to.
+```bash
+node tests/run-tests.mjs
+```
 
 ## Permissions
 
-- `storage` — settings, history, favorites, auto-apply state
-- `activeTab` / `scripting` — apply from the current Drips tab
-- `alarms` — scheduled scans and quota watch
-- `sidePanel` — sidebar UI
+- `storage` — settings, favorites, history, last targeted apply report
+- `activeTab` / `scripting` — detect active Drips Wave tab
+- `alarms` — scheduled auto-apply scans and quota watcher
+- `sidePanel` — Contributor & Maintainer sidebar UI
 - Host access: `https://www.drips.network/*`, `https://wave-api.drips.network/*`
-
-## Project structure
-
-```text
-manifest.json
-icons/
-src/
-  background.js   # service worker: API calls, scans, quota watch, alarms
-  content.js      # issue-page panel + bulk list UI
-  content.css
-  lib.js          # shared helpers/storage/API wrappers
-  ui.js           # shared popup/sidebar controller
-  popup.*         # action popup
-  sidepanel.*     # Chrome side panel
-  options.*       # settings page
-```
 
 ## Notes
 
-- Requires being logged into Drips in the same Chrome profile (requests use browser credentials).
-- This project is not affiliated with Drips.
+- Requires being logged into Drips (`drips.network/wave`) in the same Chrome profile. Uses browser cookies with automatic single-flight 401 token refresh.
+- Not affiliated with Drips.
