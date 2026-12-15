@@ -501,7 +501,7 @@ test("background Maintainer APIs cover repos/budget, applicant metrics, assign/r
   const waveAdds = [];
   const actionsTaken = [];
 
-  const { send } = bootMockWorker(async (url, opts = {}) => {
+  const { send, syncStore } = bootMockWorker(async (url, opts = {}) => {
     const u = new URL(url);
     const p = u.pathname;
     if (p === "/api/wave-program-repos") {
@@ -1202,7 +1202,7 @@ test("auto-pick vetting: 150-pt pagination, resolvedInWave filter, 409 cap, term
   let lastQuery = null;
   let releaseApplyGate = null;
 
-  const { send } = bootMockWorker(async (url, opts = {}) => {
+  const { send, syncStore } = bootMockWorker(async (url, opts = {}) => {
     const u = new URL(url);
     const p = u.pathname;
     if (p === `/api/wave-programs/${pid}/repos/applications`) {
@@ -1308,6 +1308,7 @@ test("auto-pick vetting: 150-pt pagination, resolvedInWave filter, 409 cap, term
     return jsonResponse({}, 404);
   });
 
+  syncStore.bulkDelayMs = 1;
   // 1. 150-pt top-tier repo paginates into page 2 and finds 0-applicant #888 while filtering out resolved #999
   const prev150 = await send({
     type: "TARGETED_APPLY",
@@ -1375,6 +1376,192 @@ test("auto-pick vetting: 150-pt pagination, resolvedInWave filter, 409 cap, term
   const raceRes = await livePromise;
   assert.equal(raceRes.ok, true);
   assert.equal(raceRes.summary.applied, 1);
+});
+
+test("council pass-2 fixes: TOCTOU lock, explicit batch stop, 409 limit break, partial pool note, extractError scope, and UI/options guards", async () => {
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+  const repoId = "repo-c2-1";
+  let mode = "partial"; // "partial" | "limit409" | "explicit429" | "echoSuspended"
+  let postCount = 0;
+
+  const { send, syncStore } = bootMockWorker(async (url, opts = {}) => {
+    const u = new URL(url);
+    const p = u.pathname;
+    if (p === `/api/wave-programs/${pid}/repos/applications`) {
+      return jsonResponse({
+        data: [
+          {
+            id: "wpr-c2",
+            waveProgramId: pid,
+            status: "approved",
+            repo: {
+              id: repoId,
+              gitHubRepoName: "c2-repo",
+              gitHubRepoFullName: "stellar-org/c2-repo",
+            },
+          },
+        ],
+      });
+    }
+    if (p === `/api/wave-programs/${pid}/quotas/applications/details`) {
+      return jsonResponse({ used: 0, limit: 15, remaining: 15, applications: [] });
+    }
+    if (p === "/api/issues") {
+      const search = u.searchParams.get("search");
+      if (search) {
+        const n = Number(search);
+        return jsonResponse({
+          data: [
+            {
+              id: `50000000-0000-0000-0000-000000000${String(n).padStart(3, "0")}`,
+              gitHubIssueNumber: n,
+              title: `Explicit #${n}`,
+              state: "open",
+              points: 200,
+              complexity: "large",
+              pendingApplicationsCount: 0,
+              assignedApplicant: null,
+              prLink: null,
+            },
+          ],
+          pagination: { hasNextPage: false },
+        });
+      }
+      const page = Number(u.searchParams.get("page") || 1);
+      if (mode === "partial" && page === 2) {
+        return jsonResponse({ error: "Upstream timeout" }, 502);
+      }
+      return jsonResponse({
+        data: [1, 2, 3].map((n) => ({
+          id: `60000000-0000-0000-0000-00000000000${n}`,
+          gitHubIssueNumber: n,
+          title: `Open #${n}`,
+          state: "open",
+          points: 200,
+          complexity: "large",
+          pendingApplicationsCount: 0,
+          assignedApplicant: null,
+          prLink: null,
+        })),
+        pagination: { hasNextPage: mode === "partial" && page === 1 },
+      });
+    }
+    if (p.endsWith("/applications") && opts.method === "POST") {
+      postCount++;
+      if (mode === "limit409") {
+        return jsonResponse({ error: "Per-repo application limit reached" }, 409);
+      }
+      if (mode === "explicit429") {
+        return jsonResponse({ error: "Too many requests" }, 429);
+      }
+      if (mode === "echoSuspended") {
+        return jsonResponse(
+          { error: "Invalid payload", details: { issueTitle: "Fix suspended user badge and captcha form" } },
+          403,
+        );
+      }
+      return jsonResponse({ id: "ok-" + postCount }, 201);
+    }
+    return jsonResponse({}, 404);
+  });
+  syncStore.bulkDelayMs = 1;
+
+  // 1. TOCTOU fix: firing two live TARGETED_APPLY calls synchronously (same tick, before getSettings resolves)
+  // must reject the second immediately with "already running"
+  mode = "ok";
+  postCount = 0;
+  const p1 = send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/c2-repo",
+    issueNumbers: [1],
+    message: "Hello maintainer, please can I take this?",
+    programId: pid,
+    dryRun: false,
+  });
+  const p2 = send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/c2-repo",
+    issueNumbers: [2],
+    message: "Hello maintainer, please can I take this?",
+    programId: pid,
+    dryRun: false,
+  });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, false);
+  assert.ok(r2.error.includes("already running"), "Synchronous second targeted apply must be blocked immediately");
+
+  // 2. Partial pool surfaced when page 2 fails in fetchRepoOpenIssues
+  mode = "partial";
+  const partRes = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/c2-repo",
+    issueNumbers: "",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: true,
+  });
+  assert.equal(partRes.ok, true);
+  assert.equal(partRes.poolStats.partial, true);
+  assert.ok(partRes.autoPickNote.includes("partial pool"), "Expected partial pool warning in autoPickNote");
+
+  // 3. 409 carrying a limit error breaks immediately instead of retrying 12 issues
+  mode = "limit409";
+  postCount = 0;
+  const lim409 = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/c2-repo",
+    issueNumbers: "",
+    message: "Hello maintainer, please can I take this?",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: false,
+  });
+  assert.equal(lim409.ok, true);
+  assert.equal(postCount, 1, "Limit-conflict 409 must halt immediately after 1 attempt");
+  assert.equal(lim409.summary.failed, 1);
+
+  // 4. Explicit issue-# batch halts immediately on 429 (does not fire POSTs for #2 and #3)
+  mode = "explicit429";
+  postCount = 0;
+  const exp429 = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "stellar-org/c2-repo",
+    issueNumbers: [1, 2, 3],
+    message: "Hello maintainer, please can I take this?",
+    maxPerRepo: 4,
+    programId: pid,
+    dryRun: false,
+  });
+  assert.equal(exp429.ok, true);
+  assert.equal(postCount, 1, "Explicit batch must stop on 429 via isTerminalApplyError");
+  assert.equal(exp429.summary.failed, 3);
+  assert.ok(exp429.items[1].reason.startsWith("Stopped:"));
+
+  // 5. extractError only inspects code/error/message, not echoed details fields
+  mode = "echoSuspended";
+  const echoRes = await send({
+    type: "APPLY",
+    programId: pid,
+    issueId: "60000000-0000-0000-0000-000000000001",
+    message: "Hello maintainer, please can I take this?",
+  });
+  assert.equal(echoRes.ok, false);
+  assert.equal(echoRes.error, "Invalid payload", "Should not misclassify echoed issueTitle words as Turnstile/suspended");
+
+  // 6. Static checks for options.js try/finally polling & ui.js pre-await button disable + queued scan + issue URL split
+  const optsSrc = fs.readFileSync(path.join(ROOT, "src/options.js"), "utf8");
+  assert.ok(optsSrc.includes("finally {\n      schedulePoll(isRunning);"), "options.js refresh() must always reschedule in finally");
+  const uiSrc = fs.readFileSync(path.join(ROOT, "src/ui.js"), "utf8");
+  assert.ok(
+    uiSrc.indexOf("targetPreviewBtn.disabled = true") < uiSrc.indexOf("await resolveProgram();\n        await S.saveSettings"),
+    "runTargeted must disable buttons before async awaits",
+  );
+  assert.ok(uiSrc.includes("r.queued"), "autoScan UI must handle queued scan status");
+  assert.ok(uiSrc.includes("targetRepoEl?.addEventListener(\"input\""), "ui.js must split single GitHub issue URLs pasted into Repository");
+  const libSrc = fs.readFileSync(path.join(ROOT, "src/lib.js"), "utf8");
+  assert.ok(libSrc.includes("navigator.locks.request"), "lib.js enqueueStorageWrite should use Web Locks when available");
+  assert.ok(libSrc.includes(".catch(() => {})"), "lib.js enqueueStorageWrite cleanup must suppress unhandled rejections");
 });
 
 console.log("Running Drips Wave Apply test suite...\n");

@@ -399,14 +399,14 @@
         );
       }
 
-      await resolveProgram();
-      await S.saveSettings({ message, maxPerRepo });
-      await S.setLocal({ lastTargetRepo: repoInput });
-
       if (targetPreviewBtn) targetPreviewBtn.disabled = true;
       if (targetApplyBtn) targetApplyBtn.disabled = true;
       let res;
       try {
+        await resolveProgram();
+        await S.saveSettings({ message, maxPerRepo });
+        await S.setLocal({ lastTargetRepo: repoInput });
+
         setStatus(
           autoPick
             ? dryRun
@@ -459,8 +459,28 @@
       }
     }
 
+    targetRepoEl?.addEventListener("input", () => {
+      if (!targetIssuesEl || targetIssuesEl.value.trim()) return;
+      const raw = targetRepoEl.value.trim();
+      const m = raw.match(
+        /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?:[/?#].*)?$/i,
+      );
+      if (m) {
+        targetRepoEl.value = `${m[1]}/${m[2]}`;
+        targetIssuesEl.value = m[3];
+        updateParsedIssueCount();
+      }
+    });
     targetIssuesEl?.addEventListener("input", updateParsedIssueCount);
     targetMaxPerRepoEl?.addEventListener("input", updateParsedIssueCount);
+    targetMaxPerRepoEl?.addEventListener("change", () => {
+      const clamped = Math.max(
+        1,
+        Math.min(20, Number(targetMaxPerRepoEl.value) || 4),
+      );
+      targetMaxPerRepoEl.value = String(clamped);
+      updateParsedIssueCount();
+    });
     targetPreviewBtn?.addEventListener("click", () => runTargeted(true));
     targetApplyBtn?.addEventListener("click", () => runTargeted(false));
 
@@ -682,16 +702,25 @@
       const btn = $("autoScan");
       btn.disabled = true;
       btn.textContent = "Scanning…";
-      const r = await S.scanNow();
-      btn.disabled = false;
-      btn.textContent = "Scan now";
+      let r;
+      try {
+        r = await S.scanNow();
+      } catch (err) {
+        setStatus("Scan failed: " + (err?.message || err), "err");
+        return;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Scan now";
+      }
       setStatus(
         r.ok
-          ? r.limited
-            ? "Limit reached — waiting for a free slot."
-            : `Auto-scan: ${r.applied} applied, ${r.failed} failed.`
+          ? r.queued
+            ? "Scan queued — will run once Repo Apply finishes."
+            : r.limited
+              ? "Limit reached — waiting for a free slot."
+              : `Auto-scan: ${r.applied} applied, ${r.failed} failed.`
           : "Scan failed: " + r.error,
-        r.ok ? "ok" : "err",
+        r.ok ? (r.queued ? "info" : "ok") : "err",
       );
       await renderAuto();
       if (quota) await renderQuota();

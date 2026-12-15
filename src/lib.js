@@ -320,16 +320,27 @@
     });
   }
 
-  // Per-key in-process write serializer prevents read-modify-write races
-  // when concurrent actions append to history, autoLog, autoApplied, or autoApply.
+  // Per-key write serializer prevents read-modify-write races when concurrent actions
+  // append to history, autoLog, autoApplied, or autoApply. Uses Web Locks API
+  // across extension contexts (SW / Side Panel / Options) when available, with an
+  // in-process promise-chain fallback.
   const storageQueues = new Map();
   function enqueueStorageWrite(key, fn) {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.locks &&
+      typeof navigator.locks.request === "function"
+    ) {
+      return navigator.locks.request(`drips-storage:${key}`, () => fn());
+    }
     const prev = storageQueues.get(key) || Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
     storageQueues.set(key, next);
-    next.finally(() => {
-      if (storageQueues.get(key) === next) storageQueues.delete(key);
-    });
+    next
+      .finally(() => {
+        if (storageQueues.get(key) === next) storageQueues.delete(key);
+      })
+      .catch(() => {});
     return next;
   }
 

@@ -320,19 +320,23 @@
   }
 
   async function refresh() {
-    const st = await S.getAutoStatus();
-    if (!st.ok) {
-      schedulePoll(false);
-      return;
+    let isRunning = false;
+    try {
+      const st = await S.getAutoStatus();
+      if (!st.ok) return;
+      isRunning = Boolean(st.running);
+      auto = { ...auto, ...st };
+      updateBadge(st);
+      $("lastScan").textContent = fmtTime(st.lastScanAt);
+      $("totalApplied").textContent = String(st.totalApplied || 0);
+      $("errWrap").hidden = !st.lastError;
+      $("lastError").textContent = st.lastError || "";
+      await renderLog();
+    } catch (_) {
+      // Keep polling alive even if status fetch or log rendering throws transiently
+    } finally {
+      schedulePoll(isRunning);
     }
-    auto = { ...auto, ...st };
-    updateBadge(st);
-    $("lastScan").textContent = fmtTime(st.lastScanAt);
-    $("totalApplied").textContent = String(st.totalApplied || 0);
-    $("errWrap").hidden = !st.lastError;
-    $("lastError").textContent = st.lastError || "";
-    await renderLog();
-    schedulePoll(Boolean(st.running));
   }
 
   if (chrome.storage?.onChanged) {

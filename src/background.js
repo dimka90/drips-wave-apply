@@ -14,7 +14,7 @@ const metricsCache = new Map(); // userId -> { at, metrics }
 const METRICS_TTL_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 20000;
 let scanning = false;
-let pendingRescan = false;
+let pendingRescan = null; // null | { manual: boolean }
 let targetedRunning = false;
 let bulkAddRunning = false;
 let refreshInFlight = null;
@@ -41,19 +41,27 @@ function isSafeHttpsUrl(raw) {
 
 // ---- network helpers -------------------------------------------------------
 function extractError(data, status) {
-  const rawStr =
-    typeof data === "string"
-      ? data
-      : data && typeof data === "object"
-        ? JSON.stringify(data)
+  const errFields =
+    data && typeof data === "object"
+      ? [data.code, data.error, data.message]
+          .filter((v) => typeof v === "string" && v.trim())
+          .join(" ")
+      : typeof data === "string"
+        ? data
         : "";
-  const lower = rawStr.toLowerCase();
+  const lower = errFields.toLowerCase();
 
   if (data && typeof data === "object") {
-    if (data.code === "liveness_checkpoint_required" || lower.includes("liveness_checkpoint_required")) {
+    if (
+      data.code === "liveness_checkpoint_required" ||
+      lower.includes("liveness_checkpoint_required")
+    ) {
       return "Drips requires a quick identity check — open drips.network/wave/checkpoint.";
     }
-    if (data.code === "unverified_email" || lower.includes("unverified_email")) {
+    if (
+      data.code === "unverified_email" ||
+      lower.includes("unverified_email")
+    ) {
       return "Verify your GitHub primary email address before applying.";
     }
   }
@@ -530,10 +538,12 @@ async function fetchRepoOpenIssues(programId, repoId, minNeeded = 4) {
   let lastErr = null;
   let topPts = null;
   let eligibleCount = 0;
+  let partial = false;
   for (let page = 1; page <= 3; page++) {
     const res = await apiGet(`${basePath}&page=${page}`);
     if (!res.ok) {
       lastErr = res;
+      if (issues.length > 0) partial = true;
       break;
     }
     const rows = Array.isArray(res.data?.data) ? res.data.data : [];
@@ -557,12 +567,15 @@ async function fetchRepoOpenIssues(programId, repoId, minNeeded = 4) {
     ) {
       break;
     }
+    if (page === 3 && hasNext) {
+      partial = true;
+    }
   }
 
   if (!issues.length && lastErr) {
     return { ok: false, status: lastErr.status, error: lastErr.error };
   }
-  return { ok: true, issues };
+  return { ok: true, issues, partial };
 }
 
 function isTerminalApplyError(res) {
@@ -572,7 +585,11 @@ function isTerminalApplyError(res) {
   }
   const msg = String(res.error || "").toLowerCase();
   return (
-    msg.includes("limit") ||
+    msg.includes("application limit") ||
+    msg.includes("limit reached") ||
+    msg.includes("maximum applications") ||
+    msg.includes("per-repo") ||
+    msg.includes("per-org") ||
     msg.includes("quota") ||
     msg.includes("no active wave") ||
     msg.includes("turnstile") ||
@@ -635,25 +652,26 @@ async function applyTargetedIssues(payload = {}) {
     };
   }
 
-  const settings = await S.getSettings();
-  const message = String(
-    rawMessage !== undefined ? rawMessage : settings.message || "",
-  ).trim();
-  if (!dryRun && message.length < 10) {
-    return {
-      ok: false,
-      error: "Application message must be at least 10 characters.",
-    };
-  }
-  if (!dryRun && message.length > 2000) {
-    return {
-      ok: false,
-      error: "Application message must be 2,000 characters or fewer.",
-    };
-  }
-
+  // Acquire the live-run lock synchronously before any await to prevent TOCTOU races
   if (!dryRun) targetedRunning = true;
   try {
+    const settings = await S.getSettings();
+    const message = String(
+      rawMessage !== undefined ? rawMessage : settings.message || "",
+    ).trim();
+    if (!dryRun && message.length < 10) {
+      return {
+        ok: false,
+        error: "Application message must be at least 10 characters.",
+      };
+    }
+    if (!dryRun && message.length > 2000) {
+      return {
+        ok: false,
+        error: "Application message must be 2,000 characters or fewer.",
+      };
+    }
+
     let pid;
     try {
       pid = (await normalizeProgramId(rawProgramId)) || (await ensureProgramId());
@@ -730,7 +748,7 @@ async function applyTargetedIssues(payload = {}) {
     let ready = 0;
     let skipped = 0;
     let failed = 0;
-    let authStopped = false;
+    let batchStopReason = null;
     let poolStats = null;
     let autoPickNote = null;
     const delayMs = Number(settings.bulkDelayMs) || 400;
@@ -741,10 +759,12 @@ async function applyTargetedIssues(payload = {}) {
       );
       const ranked = S.rankRepoIssuesByPriority(eligible);
       const tiers = summarizePointTiers(ranked);
+      const partialPool = Boolean(issueLookup.partial);
       poolStats = {
         totalOpen: (issueLookup.issues || []).length,
         eligibleCount: ranked.length,
         tierCounts: tiers.tierCounts,
+        partial: partialPool,
       };
 
       const repoSlotsLeft = Math.max(0, effectiveMaxPerRepo - repoUsed);
@@ -766,7 +786,9 @@ async function applyTargetedIssues(payload = {}) {
         autoPickNote =
           "No eligible open unassigned issues available in this repo.";
       } else {
-        autoPickNote = `Pool: ${ranked.length} eligible (${tiers.text})`;
+        autoPickNote =
+          `Pool: ${ranked.length} eligible (${tiers.text})` +
+          (partialPool ? " · partial pool" : "");
         let consecutiveFailures = 0;
         let conflictSkips = 0;
         const MAX_CONFLICT_SKIPS = 12;
@@ -838,6 +860,15 @@ async function applyTargetedIssues(payload = {}) {
                   : "",
             });
           } else if (res.status === 409) {
+            if (isTerminalApplyError(res)) {
+              failed++;
+              items.push({
+                ...baseItem,
+                status: "failed",
+                reason: res.error || "Conflict — application limit reached.",
+              });
+              break;
+            }
             skipped++;
             conflictSkips++;
             appliedIssueIds.add(issue.id);
@@ -881,12 +912,12 @@ async function applyTargetedIssues(payload = {}) {
       const issueByNumber = issueLookup;
       for (let idx = 0; idx < numbers.length; idx++) {
         const num = numbers[idx];
-        if (authStopped) {
+        if (batchStopReason) {
           failed++;
           items.push({
             issueNumber: num,
             status: "failed",
-            reason: "Stopped due to authorization error.",
+            reason: `Stopped: ${batchStopReason}`,
           });
           continue;
         }
@@ -1037,16 +1068,28 @@ async function applyTargetedIssues(payload = {}) {
             reason: "",
           });
         } else if (res.status === 409) {
-          skipped++;
-          appliedIssueIds.add(issue.id);
-          items.push({
-            ...baseItem,
-            status: "already_applied",
-            reason: "You already applied to this issue.",
-          });
+          if (isTerminalApplyError(res)) {
+            failed++;
+            batchStopReason = res.error || "application limit reached";
+            items.push({
+              ...baseItem,
+              status: "failed",
+              reason: res.error || "Conflict — application limit reached.",
+            });
+          } else {
+            skipped++;
+            appliedIssueIds.add(issue.id);
+            items.push({
+              ...baseItem,
+              status: "already_applied",
+              reason: "You already applied to this issue.",
+            });
+          }
         } else {
           failed++;
-          if (res.status === 401 || res.status === 403) authStopped = true;
+          if (isTerminalApplyError(res)) {
+            batchStopReason = res.error || `HTTP ${res.status}`;
+          }
           await S.pushHistory({
             issueId: issue.id,
             issueNumber: num,
@@ -1066,7 +1109,7 @@ async function applyTargetedIssues(payload = {}) {
           });
         }
 
-        if (!authStopped && idx < numbers.length - 1 && delayMs > 0) {
+        if (!batchStopReason && idx < numbers.length - 1 && delayMs > 0) {
           await new Promise((r) => setTimeout(r, delayMs));
         }
       }
@@ -1129,12 +1172,7 @@ async function applyTargetedIssues(payload = {}) {
   } finally {
     if (!dryRun) {
       targetedRunning = false;
-      if (pendingRescan && !scanning) {
-        pendingRescan = false;
-        setTimeout(() => {
-          runScan(false);
-        }, 250);
-      }
+      drainPendingRescan();
     }
   }
 }
@@ -1152,12 +1190,31 @@ function qualifies(issue) {
   );
 }
 
+function drainPendingRescan() {
+  if (!pendingRescan || scanning || targetedRunning) return;
+  const req = pendingRescan;
+  pendingRescan = null;
+  setTimeout(async () => {
+    if (scanning || targetedRunning) {
+      pendingRescan = {
+        manual: Boolean(req.manual || pendingRescan?.manual),
+      };
+      return;
+    }
+    if (!req.manual) {
+      const auto = await S.getAutoSettings();
+      if (!auto.enabled) return;
+    }
+    runScan(Boolean(req.manual));
+  }, 250);
+}
+
 async function runScan(manual = false) {
   if (scanning) {
     return { ok: false, error: "Scan already running" };
   }
   if (targetedRunning) {
-    pendingRescan = true;
+    pendingRescan = { manual: Boolean(manual || pendingRescan?.manual) };
     return { ok: true, queued: true, applied: 0, failed: 0, skipped: 0 };
   }
   scanning = true;
@@ -1385,21 +1442,16 @@ async function runScan(manual = false) {
     return { ok: false, error, applied, failed, skipped };
   } finally {
     scanning = false;
-    if (pendingRescan) {
-      pendingRescan = false;
-      setTimeout(() => {
-        runScan(false);
-      }, 250);
-    }
+    drainPendingRescan();
   }
 }
 
-function triggerRescanOrQueue() {
+function triggerRescanOrQueue(manual = false) {
   if (scanning || targetedRunning) {
-    pendingRescan = true;
+    pendingRescan = { manual: Boolean(manual || pendingRescan?.manual) };
     return Promise.resolve({ ok: true, queued: true });
   }
-  return runScan(false);
+  return runScan(Boolean(manual));
 }
 
 // ---- maintainer APIs (Overview, Applicant Triage, Bulk Add to Wave) --------
