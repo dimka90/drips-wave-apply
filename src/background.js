@@ -138,6 +138,7 @@ function apiGet(path) {
 
 function mapRepoRecord(r) {
   const repoObj = r?.repo || r || {};
+  const orgObj = r?.org || repoObj.org || {};
   return {
     waveProgramRepoId: r?.id || null,
     waveProgramId: r?.waveProgramId || null,
@@ -155,8 +156,14 @@ function mapRepoRecord(r) {
     orgPointsUsed: r?.orgPointsUsed ?? null,
     orgPointsBudget: r?.orgPointsBudget ?? null,
     orgPointsRemaining: r?.orgPointsRemaining ?? null,
-    orgLogin: repoObj.org?.gitHubOrgLogin || "",
-    orgId: repoObj.org?.id || null,
+    userApplicationsUsed: r?.userApplicationsUsed ?? null,
+    userApplicationsLimit: r?.userApplicationsLimit ?? null,
+    userApplicationsRemaining: r?.userApplicationsRemaining ?? null,
+    orgApplicationsUsed: r?.orgApplicationsUsed ?? null,
+    orgApplicationsLimit: r?.orgApplicationsLimit ?? null,
+    orgApplicationsRemaining: r?.orgApplicationsRemaining ?? null,
+    orgLogin: orgObj.gitHubOrgLogin || "",
+    orgId: orgObj.id || null,
   };
 }
 
@@ -438,7 +445,7 @@ async function lookupIssuesByNumbersBatch(
       const targetNum = uniqueNums[cursor++];
       if (byNumber.has(targetNum)) continue;
       const searchRes = await apiGet(
-        `/issues?limit=25&repoId=${encodeURIComponent(
+        `/issues?limit=100&repoId=${encodeURIComponent(
           repoId,
         )}${filterParams}&search=${encodeURIComponent(String(targetNum))}`,
       );
@@ -558,7 +565,20 @@ async function applyTargetedIssues(payload = {}) {
       ? buildPendingRepoCounts(quotaBefore)
       : { counts: new Map(), appliedIssueIds: new Set() };
 
-    let repoUsed = repoPendingCounts.get(repoKey) || 0;
+    const effectiveMaxPerRepo =
+      repo.userApplicationsLimit !== null && repo.userApplicationsLimit !== undefined
+        ? Math.min(maxPerRepo, Number(repo.userApplicationsLimit))
+        : maxPerRepo;
+    let repoUsed = Math.max(
+      repoPendingCounts.get(repoKey) || 0,
+      repo.userApplicationsUsed !== null && repo.userApplicationsUsed !== undefined
+        ? Number(repo.userApplicationsUsed)
+        : 0,
+    );
+    let orgRemaining =
+      repo.orgApplicationsRemaining !== null && repo.orgApplicationsRemaining !== undefined
+        ? Number(repo.orgApplicationsRemaining)
+        : null;
     let globalRemaining = quotaBefore.ok ? Number(quotaBefore.remaining ?? 0) : null;
     const globalLimit = quotaBefore.ok ? Number(quotaBefore.limit ?? 15) : 15;
 
@@ -643,12 +663,22 @@ async function applyTargetedIssues(payload = {}) {
       continue;
     }
 
-    if (repoUsed >= maxPerRepo) {
+    if (repoUsed >= effectiveMaxPerRepo) {
       skipped++;
       items.push({
         ...baseItem,
         status: "repo_cap_reached",
-        reason: `Per-repo limit reached (${repoUsed}/${maxPerRepo}).`,
+        reason: `Per-repo limit reached (${repoUsed}/${effectiveMaxPerRepo}).`,
+      });
+      continue;
+    }
+
+    if (orgRemaining !== null && orgRemaining <= 0) {
+      skipped++;
+      items.push({
+        ...baseItem,
+        status: "repo_cap_reached",
+        reason: "Per-org application limit reached for this repo's org.",
       });
       continue;
     }
@@ -666,6 +696,7 @@ async function applyTargetedIssues(payload = {}) {
     if (dryRun) {
       ready++;
       repoUsed++;
+      if (orgRemaining !== null) orgRemaining--;
       if (globalRemaining !== null) globalRemaining--;
       items.push({
         ...baseItem,
@@ -683,6 +714,7 @@ async function applyTargetedIssues(payload = {}) {
       applied++;
       repoUsed++;
       appliedIssueIds.add(issue.id);
+      if (orgRemaining !== null) orgRemaining--;
       if (globalRemaining !== null) globalRemaining--;
       await S.markAutoApplied(issue.id);
       await S.pushHistory({
@@ -765,14 +797,14 @@ async function applyTargetedIssues(payload = {}) {
     }
   }
 
-  const report = {
-    ok: true,
-    dryRun,
-    programId: pid,
-    repoInput: String(repoInput || ""),
-    repo,
-    maxPerRepo,
-    repoPendingAfter: repoUsed,
+    const report = {
+      ok: true,
+      dryRun,
+      programId: pid,
+      repoInput: String(repoInput || ""),
+      repo,
+      maxPerRepo: effectiveMaxPerRepo,
+      repoPendingAfter: repoUsed,
     summary: {
       total: numbers.length,
       applied,
@@ -876,7 +908,10 @@ async function runScan(manual = false) {
     const already = new Set([
       ...appliedIssueIds,
       ...(await S.getAutoApplied()),
-      ...(await S.getHistory()).map((h) => h.issueId).filter(Boolean),
+      ...(await S.getHistory())
+        .filter((h) => h && h.ok)
+        .map((h) => h.issueId)
+        .filter(Boolean),
     ]);
 
     // Fetch candidates: query each favorite repo directly by repoId when scope === "favorites"

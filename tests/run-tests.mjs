@@ -787,6 +787,101 @@ test("vetting hardening: sender isolation, https-only OPEN_TAB, backlog mine=tru
   );
 });
 
+test("pass-2 vetting: server org cap, top-level org mapping, failed-history retry, and options XSS cleanliness", async () => {
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+  const optJs = fs.readFileSync(path.join(ROOT, "src/options.js"), "utf8");
+  assert.ok(!optJs.includes(".innerHTML"), "Expected zero innerHTML in src/options.js");
+  const uiJs = fs.readFileSync(path.join(ROOT, "src/ui.js"), "utf8");
+  assert.ok(uiJs.includes("mntViewSeq"), "Expected race-condition sequence guard in Maintainer view");
+  assert.ok(uiJs.includes("chrome.storage?.onChanged"), "Expected live settings sync in Side Panel");
+
+  // 1. Server orgApplicationsRemaining=1 caps TARGETED_APPLY after 1 issue even when repo cap is 4
+  const { send, localStore, syncStore } = bootMockWorker(async (url, opts = {}) => {
+    const u = new URL(url);
+    if (u.pathname === `/api/wave-programs/${pid}/repos/applications`) {
+      return jsonResponse({
+        data: [
+          {
+            id: "wpr-orgcap",
+            waveProgramId: pid,
+            status: "approved",
+            userApplicationsUsed: 0,
+            userApplicationsLimit: 4,
+            userApplicationsRemaining: 4,
+            orgApplicationsUsed: 3,
+            orgApplicationsLimit: 4,
+            orgApplicationsRemaining: 1,
+            org: { id: "org-1", gitHubOrgLogin: "acme-org" },
+            repo: {
+              id: "repo-org-1",
+              gitHubRepoName: "alpha",
+              gitHubRepoFullName: "acme-org/alpha",
+            },
+          },
+        ],
+      });
+    }
+    if (u.pathname.endsWith("/quotas/applications/details")) {
+      return jsonResponse({ used: 3, limit: 15, remaining: 12, applications: [] });
+    }
+    if (u.pathname === "/api/issues") {
+      if (u.searchParams.get("search") === "11") {
+        return jsonResponse({
+          data: [{ id: "ffffffff-ffff-ffff-ffff-ffffffff0011", gitHubIssueNumber: 11, title: "Issue 11", state: "open", points: 100 }],
+        });
+      }
+      if (u.searchParams.get("search") === "12") {
+        return jsonResponse({
+          data: [{ id: "ffffffff-ffff-ffff-ffff-ffffffff0012", gitHubIssueNumber: 12, title: "Issue 12", state: "open", points: 100 }],
+        });
+      }
+      return jsonResponse({
+        data: [
+          {
+            id: "ffffffff-ffff-ffff-ffff-ffffffff0099",
+            gitHubIssueNumber: 99,
+            title: "Previously failed transient issue",
+            state: "open",
+            pendingApplicationsCount: 0,
+            assignedApplicant: null,
+            prLink: null,
+            repo: { id: "repo-fav-1", gitHubRepoFullName: "Invoice-Liquidity-Network/ILN-Smart-Contract" },
+          },
+        ],
+      });
+    }
+    if (u.pathname.endsWith("/applications") && opts.method === "POST") {
+      return jsonResponse({ id: "app-ok" }, 201);
+    }
+    return jsonResponse({}, 404);
+  });
+
+  const preview = await send({
+    type: "TARGETED_APPLY",
+    repoInput: "acme-org/alpha",
+    issueNumbers: [11, 12],
+    programId: pid,
+    dryRun: true,
+  });
+  assert.equal(preview.ok, true);
+  assert.equal(preview.repo.orgLogin, "acme-org", "Expected top-level r.org mapped cleanly");
+  assert.equal(preview.summary.ready, 1);
+  assert.equal(preview.summary.skipped, 1);
+  assert.equal(preview.items[1].status, "repo_cap_reached");
+  assert.ok(preview.items[1].reason.includes("Per-org"));
+
+  // 2. A previously failed history entry (ok: false) must NOT permanently block runScan() from retrying
+  localStore.history.push({
+    issueId: "ffffffff-ffff-ffff-ffff-ffffffff0099",
+    ok: false,
+    status: 429,
+  });
+  syncStore.autoApply.scope = "favorites";
+  const scanRes = await send({ type: "SCAN_NOW" });
+  assert.equal(scanRes.ok, true);
+  assert.equal(scanRes.applied, 1, "Expected transient failed issue to be retried in SCAN_NOW");
+});
+
 console.log("Running Drips Wave Apply test suite...\n");
 for (const { name, fn } of queue) {
   await fn();

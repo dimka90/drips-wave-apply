@@ -521,7 +521,12 @@
       sidebarBtn.addEventListener("click", async () => {
         if (!chrome.sidePanel?.open) return;
         try {
-          await chrome.sidePanel.open({ windowId: activeTab?.windowId });
+          let windowId = activeTab?.windowId;
+          if (!windowId && chrome.windows?.getCurrent) {
+            const win = await chrome.windows.getCurrent();
+            windowId = win?.id;
+          }
+          await chrome.sidePanel.open({ windowId });
         } catch (err) {
           setStatus("Could not open sidebar: " + (err?.message || err), "err");
         }
@@ -648,16 +653,21 @@
       const pid = await resolveProgram();
       if (!pid || !$("quotaList")) return;
       let data = await S.getQuotaDetails(pid);
+      let fromCache = false;
+      const liveErr = !data.ok ? data.error : null;
       if (!data.ok) {
         const cached = await S.getAutoQuota();
-        if (cached) data = { ok: true, ...cached };
-        else {
+        if (cached) {
+          data = { ok: true, ...cached };
+          fromCache = true;
+        } else {
           $("quotaNote").textContent =
-            data.error || "Sign in to drips.network/wave to view quota.";
+            liveErr || "Sign in to drips.network/wave to view quota.";
           return;
         }
+      } else {
+        await S.setAutoQuota({ ...data, at: Date.now() });
       }
-      await S.setAutoQuota({ ...data, at: Date.now() });
 
       const used = Number(data.used ?? 0);
       const limit = Number(data.limit ?? 15);
@@ -667,8 +677,9 @@
       $("quotaRemaining").textContent = `${remaining} left`;
       $("quotaBar").style.width = `${Math.min(100, (used / Math.max(1, limit)) * 100)}%`;
       $("quotaBar").classList.toggle("full", used >= limit);
-      $("quotaNote").textContent =
-        remaining === 0
+      $("quotaNote").textContent = fromCache
+        ? `Cached · ${liveErr || "Could not refresh live quota."}`
+        : remaining === 0
           ? "Limit reached — a slot frees when an application is assigned or withdrawn."
           : `${remaining} global slot${remaining === 1 ? "" : "s"} available.`;
 
@@ -956,11 +967,16 @@
       setStatus("Maintainer data refreshed.", "ok");
     });
 
+    let mntViewSeq = 0;
     async function loadMaintainerCurrentView() {
       if (!mnt.selectedRepoId) return;
+      const seq = ++mntViewSeq;
+      const reqRepoId = mnt.selectedRepoId;
+      const reqMode = mnt.mode;
       await resolveProgram();
+      if (seq !== mntViewSeq) return;
 
-      if (mnt.mode === "backlog") {
+      if (reqMode === "backlog") {
         if (mntBacklogList) {
           mntBacklogList.textContent = "";
           const el = document.createElement("div");
@@ -970,9 +986,10 @@
         }
         const res = await S.getMaintainerRepoIssues(
           programId,
-          mnt.selectedRepoId,
+          reqRepoId,
           "backlog",
         );
+        if (seq !== mntViewSeq) return;
         if (!res.ok) {
           mntBacklogList.textContent = "";
           const err = document.createElement("div");
@@ -990,7 +1007,7 @@
 
       if (mntIssuesTitle) {
         mntIssuesTitle.textContent =
-          mnt.mode === "pending"
+          reqMode === "pending"
             ? "Issues waiting for review"
             : "All open Wave issues";
       }
@@ -1004,9 +1021,10 @@
 
       const res = await S.getMaintainerRepoIssues(
         programId,
-        mnt.selectedRepoId,
-        mnt.mode,
+        reqRepoId,
+        reqMode,
       );
+      if (seq !== mntViewSeq) return;
       if (!res.ok) {
         mntIssuesList.textContent = "";
         const err = document.createElement("div");
@@ -1581,6 +1599,34 @@
         refreshActiveTabContext();
       }
     });
+
+    // Live-sync favorites, default message, and per-repo cap when updated in Settings
+    if (chrome.storage?.onChanged) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== "sync") return;
+        if (changes.autoApply?.newValue) {
+          settings.autoApply = {
+            ...S.AUTO_DEFAULTS,
+            ...changes.autoApply.newValue,
+          };
+          renderFavoriteChips();
+          renderAuto();
+        }
+        if (changes.message?.newValue !== undefined && document.activeElement !== messageEl) {
+          settings.message = changes.message.newValue;
+          if (messageEl) {
+            messageEl.value = settings.message;
+            updateMsgCharHint();
+          }
+        }
+        if (changes.maxPerRepo?.newValue !== undefined) {
+          settings.maxPerRepo = changes.maxPerRepo.newValue;
+          if (targetMaxPerRepoEl && document.activeElement !== targetMaxPerRepoEl) {
+            targetMaxPerRepoEl.value = String(settings.maxPerRepo);
+          }
+        }
+      });
+    }
 
     setInterval(() => {
       if (document.hidden) return;

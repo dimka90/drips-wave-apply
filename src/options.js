@@ -92,6 +92,14 @@
   });
 
   // ---- repo finder ---------------------------------------------------------
+  function setEmptyMessage(el, text) {
+    el.textContent = "";
+    const div = document.createElement("div");
+    div.className = "empty";
+    div.textContent = text;
+    el.appendChild(div);
+  }
+
   async function doSearch(query) {
     if (!auto.programId) {
       setMsg("Resolve the Wave program first.", true);
@@ -102,13 +110,13 @@
     $("repoSearchBtn").disabled = false;
 
     const results = $("repoResults");
-    results.innerHTML = "";
+    results.textContent = "";
     if (!r.ok) {
       setMsg("Search failed: " + r.error, true);
       return;
     }
     if (!r.repos.length) {
-      results.innerHTML = '<div class="empty">No repos found.</div>';
+      setEmptyMessage(results, "No repos found.");
       setMsg("No repos matched that search.");
       return;
     }
@@ -189,12 +197,14 @@
 
   function renderFavorites() {
     const list = $("favorites");
-    list.innerHTML = "";
+    list.textContent = "";
     const favs = auto.favorites || [];
     $("favCount").textContent = `${favs.length} repo${favs.length === 1 ? "" : "s"}`;
     if (!favs.length) {
-      list.innerHTML =
-        '<div class="empty">No favorites yet. Search above or paste a GitHub repo URL.</div>';
+      setEmptyMessage(
+        list,
+        "No favorites yet. Search above or paste a GitHub repo URL.",
+      );
       return;
     }
     favs.forEach((f) => list.appendChild(repoRow(f, false)));
@@ -252,9 +262,9 @@
   async function renderLog() {
     const log = await S.getAutoLog();
     const el = $("log");
-    el.innerHTML = "";
+    el.textContent = "";
     if (!log.length) {
-      el.innerHTML = '<div class="empty">No automation activity yet.</div>';
+      setEmptyMessage(el, "No automation activity yet.");
       return;
     }
     log.slice(0, 100).forEach((e) => {
