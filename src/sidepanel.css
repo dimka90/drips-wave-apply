@@ -293,6 +293,78 @@ textarea:focus {
   box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
 }
 
+.repo-input-wrap {
+  position: relative;
+}
+
+.repo-suggest {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 30;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.48);
+  max-height: 210px;
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.repo-suggest-item {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.repo-suggest-item:hover,
+.repo-suggest-item.active {
+  background: var(--surface-3);
+  border-color: var(--border);
+}
+
+.repo-suggest-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.repo-suggest-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.repo-mult-badge {
+  font-size: 10px;
+  font-weight: 600;
+  color: #a5b4fc;
+  background: var(--accent-soft);
+  border: 1px solid rgba(85, 85, 255, 0.28);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
 .inp-sm {
   padding: 5px 8px;
   font-size: 12px;

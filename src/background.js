@@ -179,6 +179,7 @@ function mapRepoRecord(r) {
     description: (repoObj.description || "").slice(0, 160),
     stars: repoObj.stargazersCount || 0,
     issueCount: r?.issueCount || 0,
+    pointsMultiplier: r?.pointsMultiplier ?? null,
     pointsUsed: r?.pointsUsed ?? null,
     pointsBudget: r?.pointsBudget ?? null,
     pointsRemaining: r?.pointsRemaining ?? null,
@@ -314,24 +315,53 @@ async function resolveRepo(programId, rawInput) {
     };
   }
 
-  // Fallback for bare repo name without owner
+  // Fallback for bare project / repo name without owner (e.g. "predinex-stellar")
   const res = await searchRepos(pid, text);
   if (!res.ok) return res;
   const lower = text.toLowerCase();
   const exactName = res.repos.filter(
     (r) => r.name.toLowerCase() === lower || r.fullName.toLowerCase() === lower,
   );
-  if (exactName.length === 1) {
-    return { ok: true, repo: exactName[0] };
+  const picked =
+    exactName.length === 1
+      ? exactName[0]
+      : res.repos.length === 1
+        ? res.repos[0]
+        : null;
+
+  if (picked) {
+    // Enrich with authenticated per-repo / per-org application limits when available
+    if (picked.fullName && picked.userApplicationsLimit == null) {
+      const exact = await apiGet(
+        `/wave-programs/${pid}/repos/applications?repoFullNames=${encodeURIComponent(
+          picked.fullName,
+        )}`,
+      );
+      if (exact.ok && Array.isArray(exact.data?.data)) {
+        const hit = exact.data.data.find(
+          (r) =>
+            (r.repo?.gitHubRepoFullName || "").toLowerCase() ===
+            picked.fullName.toLowerCase(),
+        );
+        if (hit && (!hit.status || hit.status === "approved")) {
+          return { ok: true, repo: mapRepoRecord(hit) };
+        }
+      }
+    }
+    return { ok: true, repo: picked };
   }
-  if (res.repos.length === 1) {
-    return { ok: true, repo: res.repos[0] };
-  }
+
   if (res.repos.length > 1) {
+    const sorted = [...res.repos].sort((a, b) => {
+      const aStarts = a.name.toLowerCase().startsWith(lower) ? 0 : 1;
+      const bStarts = b.name.toLowerCase().startsWith(lower) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      return (b.issueCount || 0) - (a.issueCount || 0);
+    });
     return {
       ok: false,
-      error: `Multiple repos match "${text}" — use owner/repo (e.g. ${res.repos[0].fullName}).`,
-      candidates: res.repos.slice(0, 6),
+      error: `Multiple repos match "${text}" — pick one from the list below or enter owner/repo.`,
+      candidates: sorted.slice(0, 6),
     };
   }
   return { ok: false, error: `No approved repo found matching "${text}".` };

@@ -36,14 +36,17 @@
           </div>
 
           <label class="lbl" for="targetRepo">Repository</label>
-          <input
-            type="text"
-            id="targetRepo"
-            class="inp"
-            placeholder="owner/repo or https://github.com/owner/repo"
-            autocomplete="off"
-            spellcheck="false"
-          />
+          <div class="repo-input-wrap">
+            <input
+              type="text"
+              id="targetRepo"
+              class="inp"
+              placeholder="Project name, owner/repo, or GitHub URL"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <div class="repo-suggest hidden" id="repoSuggest" role="listbox" aria-label="Matching Wave repositories"></div>
+          </div>
           <div class="fav-chips" id="favChips"></div>
 
           <div class="split-row">

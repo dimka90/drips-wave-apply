@@ -1564,6 +1564,107 @@ test("council pass-2 fixes: TOCTOU lock, explicit batch stop, 409 limit break, p
   assert.ok(libSrc.includes(".catch(() => {})"), "lib.js enqueueStorageWrite cleanup must suppress unhandled rejections");
 });
 
+test("bare project name resolution (predinex-stellar), authenticated cap enrichment, and ambiguous candidate suggestions", async () => {
+  const pid = "fdc01c95-806f-4b6a-998b-a6ed37e0d81b";
+  let enrichedCalled = false;
+
+  const { send } = bootMockWorker(async (url) => {
+    const u = new URL(url);
+    const p = u.pathname;
+    if (p === `/api/wave-programs/${pid}/repos`) {
+      const q = (u.searchParams.get("search") || "").toLowerCase();
+      if (q.includes("predinex")) {
+        return jsonResponse({
+          data: [
+            {
+              id: "wpr-pred",
+              waveProgramId: pid,
+              status: "approved",
+              issueCount: 3,
+              pointsMultiplier: 2,
+              repo: {
+                id: "repo-pred-1",
+                gitHubRepoName: "predinex-stellar",
+                gitHubRepoFullName: "chunks-labz/predinex-stellar",
+              },
+            },
+          ],
+        });
+      }
+      if (q.includes("safetrust")) {
+        return jsonResponse({
+          data: [
+            {
+              id: "wpr-st-1",
+              waveProgramId: pid,
+              status: "approved",
+              issueCount: 0,
+              repo: { id: "st-1", gitHubRepoName: "frontend-SafeTrust", gitHubRepoFullName: "safetrustcr/frontend-SafeTrust" },
+            },
+            {
+              id: "wpr-st-2",
+              waveProgramId: pid,
+              status: "approved",
+              issueCount: 6,
+              repo: { id: "st-2", gitHubRepoName: "backend-SafeTrust", gitHubRepoFullName: "safetrustcr/backend-SafeTrust" },
+            },
+          ],
+        });
+      }
+      return jsonResponse({ data: [] });
+    }
+    if (p === `/api/wave-programs/${pid}/repos/applications`) {
+      if (u.searchParams.get("repoFullNames") === "chunks-labz/predinex-stellar") {
+        enrichedCalled = true;
+        return jsonResponse({
+          data: [
+            {
+              id: "wpr-pred",
+              waveProgramId: pid,
+              status: "approved",
+              issueCount: 3,
+              pointsMultiplier: 2,
+              userApplicationsUsed: 1,
+              userApplicationsLimit: 4,
+              orgApplicationsRemaining: 3,
+              repo: {
+                id: "repo-pred-1",
+                gitHubRepoName: "predinex-stellar",
+                gitHubRepoFullName: "chunks-labz/predinex-stellar",
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({ data: [] });
+    }
+    return jsonResponse({}, 404);
+  });
+
+  // 1. Bare project name "predinex-stellar" resolves to full repo & enriches server limits
+  const res = await send({
+    type: "RESOLVE_REPO",
+    programId: pid,
+    repoInput: "predinex-stellar",
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.repo.fullName, "chunks-labz/predinex-stellar");
+  assert.equal(res.repo.pointsMultiplier, 2);
+  assert.equal(enrichedCalled, true, "Bare project name should enrich with authenticated application limits");
+  assert.equal(res.repo.userApplicationsUsed, 1);
+  assert.equal(res.repo.orgApplicationsRemaining, 3);
+
+  // 2. Ambiguous bare name returns sorted candidates (more issues first)
+  const ambig = await send({
+    type: "RESOLVE_REPO",
+    programId: pid,
+    repoInput: "SafeTrust",
+  });
+  assert.equal(ambig.ok, false);
+  assert.equal(ambig.candidates.length, 2);
+  assert.equal(ambig.candidates[0].fullName, "safetrustcr/backend-SafeTrust");
+});
+
 console.log("Running Drips Wave Apply test suite...\n");
 for (const { name, fn } of queue) {
   await fn();

@@ -184,6 +184,7 @@
 
     // ---- Targeted Repo + Issue # Apply (Side Panel) -----------------------
     const targetRepoEl = $("targetRepo");
+    const repoSuggestEl = $("repoSuggest");
     const targetIssuesEl = $("targetIssues");
     const targetMaxPerRepoEl = $("targetMaxPerRepo");
     const parsedCountPill = $("parsedCountPill");
@@ -195,6 +196,119 @@
     const reportRepoMeta = $("reportRepoMeta");
     const reportBadges = $("reportBadges");
     const reportList = $("reportList");
+
+    let repoSuggestTimer = null;
+    let repoSearchSeq = 0;
+    let suggestItems = [];
+    let suggestIdx = -1;
+
+    function hideRepoSuggest() {
+      clearTimeout(repoSuggestTimer);
+      repoSuggestTimer = null;
+      suggestItems = [];
+      suggestIdx = -1;
+      if (repoSuggestEl) {
+        repoSuggestEl.textContent = "";
+        repoSuggestEl.classList.add("hidden");
+      }
+    }
+
+    function selectRepoSuggestion(repo) {
+      if (!repo?.fullName || !targetRepoEl) return;
+      targetRepoEl.value = repo.fullName;
+      hideRepoSuggest();
+      updateParsedIssueCount();
+    }
+
+    function updateSuggestHighlight() {
+      if (!repoSuggestEl) return;
+      const rows = repoSuggestEl.querySelectorAll(".repo-suggest-item");
+      rows.forEach((row, idx) => {
+        row.classList.toggle("active", idx === suggestIdx);
+        row.setAttribute("aria-selected", String(idx === suggestIdx));
+      });
+    }
+
+    function renderRepoSuggest(repos) {
+      if (!repoSuggestEl) return;
+      const list = (repos || []).filter((r) => r?.fullName).slice(0, 6);
+      suggestItems = list;
+      suggestIdx = -1;
+      repoSuggestEl.textContent = "";
+      if (!list.length) {
+        repoSuggestEl.classList.add("hidden");
+        return;
+      }
+      list.forEach((repo) => {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "repo-suggest-item";
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", "false");
+
+        const name = document.createElement("span");
+        name.className = "repo-suggest-name";
+        name.textContent = repo.fullName;
+        item.appendChild(name);
+
+        const meta = document.createElement("span");
+        meta.className = "repo-suggest-meta";
+        if (repo.pointsMultiplier && Number(repo.pointsMultiplier) > 1) {
+          const mult = document.createElement("span");
+          mult.className = "repo-mult-badge";
+          mult.textContent = `${repo.pointsMultiplier}x`;
+          meta.appendChild(mult);
+        }
+        if (repo.issueCount !== undefined && repo.issueCount !== null) {
+          const cnt = document.createElement("span");
+          cnt.textContent = `${repo.issueCount} issue${repo.issueCount === 1 ? "" : "s"}`;
+          meta.appendChild(cnt);
+        }
+        item.appendChild(meta);
+
+        item.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          selectRepoSuggestion(repo);
+        });
+        repoSuggestEl.appendChild(item);
+      });
+      repoSuggestEl.classList.remove("hidden");
+    }
+
+    function scheduleRepoSuggest() {
+      if (!targetRepoEl || !repoSuggestEl) return;
+      clearTimeout(repoSuggestTimer);
+      const q = targetRepoEl.value.trim();
+      if (q.length < 2 || /^https?:\/\//i.test(q) || q.includes("github.com/")) {
+        hideRepoSuggest();
+        return;
+      }
+      const seq = ++repoSearchSeq;
+      repoSuggestTimer = setTimeout(async () => {
+        try {
+          const pid = await resolveProgram();
+          if (!pid || seq !== repoSearchSeq) return;
+          const res = await S.searchRepos(pid, q);
+          if (seq !== repoSearchSeq) return;
+          if (!res.ok || !Array.isArray(res.repos) || !res.repos.length) {
+            hideRepoSuggest();
+            return;
+          }
+          const lower = q.toLowerCase();
+          // If the user already typed the exact owner/repo and it's the only match, don't clutter with a 1-row popup
+          if (
+            res.repos.length === 1 &&
+            res.repos[0].fullName.toLowerCase() === lower
+          ) {
+            hideRepoSuggest();
+            return;
+          }
+          renderRepoSuggest(res.repos);
+        } catch (_) {
+          // Non-fatal autocomplete error
+        }
+      }, 250);
+    }
 
     function updateParsedIssueCount() {
       if (!targetIssuesEl || !parsedCountPill) return;
@@ -246,6 +360,7 @@
         chip.addEventListener("click", () => {
           if (targetRepoEl) {
             targetRepoEl.value = fav.fullName;
+            hideRepoSuggest();
             updateParsedIssueCount();
           }
         });
@@ -399,6 +514,7 @@
         );
       }
 
+      hideRepoSuggest();
       if (targetPreviewBtn) targetPreviewBtn.disabled = true;
       if (targetApplyBtn) targetApplyBtn.disabled = true;
       let res;
@@ -436,6 +552,9 @@
 
       if (!res.ok) {
         setStatus(res.error || "Targeted apply failed.", "err");
+        if (Array.isArray(res.candidates) && res.candidates.length) {
+          renderRepoSuggest(res.candidates);
+        }
         return;
       }
 
@@ -460,15 +579,50 @@
     }
 
     targetRepoEl?.addEventListener("input", () => {
-      if (!targetIssuesEl || targetIssuesEl.value.trim()) return;
       const raw = targetRepoEl.value.trim();
-      const m = raw.match(
-        /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?:[/?#].*)?$/i,
-      );
-      if (m) {
-        targetRepoEl.value = `${m[1]}/${m[2]}`;
-        targetIssuesEl.value = m[3];
-        updateParsedIssueCount();
+      if (targetIssuesEl && !targetIssuesEl.value.trim()) {
+        const m = raw.match(
+          /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?:[/?#].*)?$/i,
+        );
+        if (m) {
+          targetRepoEl.value = `${m[1]}/${m[2]}`;
+          targetIssuesEl.value = m[3];
+          hideRepoSuggest();
+          updateParsedIssueCount();
+          return;
+        }
+      }
+      scheduleRepoSuggest();
+    });
+    targetRepoEl?.addEventListener("keydown", (e) => {
+      if (!suggestItems.length) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        suggestIdx = (suggestIdx + 1) % suggestItems.length;
+        updateSuggestHighlight();
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        suggestIdx = (suggestIdx - 1 + suggestItems.length) % suggestItems.length;
+        updateSuggestHighlight();
+      } else if (e.key === "Enter" && suggestIdx >= 0) {
+        e.preventDefault();
+        selectRepoSuggestion(suggestItems[suggestIdx]);
+      } else if (e.key === "Escape") {
+        hideRepoSuggest();
+      }
+    });
+    targetRepoEl?.addEventListener("blur", () => {
+      setTimeout(() => {
+        if (document.activeElement !== targetRepoEl) hideRepoSuggest();
+      }, 150);
+    });
+    document.addEventListener("click", (e) => {
+      if (
+        repoSuggestEl &&
+        !repoSuggestEl.classList.contains("hidden") &&
+        !e.target.closest(".repo-input-wrap")
+      ) {
+        hideRepoSuggest();
       }
     });
     targetIssuesEl?.addEventListener("input", updateParsedIssueCount);
